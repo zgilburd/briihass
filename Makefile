@@ -28,7 +28,7 @@ test-race: ## Run unit tests with the race detector.
 
 test-postgres: ## Spin up a throwaway Postgres in Docker and run the store integration tests.
 	@$(DOCKER) rm -f briihass-pg-test 2>/dev/null || true
-	@$(DOCKER) run -d --rm --name briihass-pg-test -p 5433:5432 -e POSTGRES_PASSWORD=test docker.io/library/postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139 >/dev/null
+	@$(DOCKER) run -d --rm --name briihass-pg-test -p 5433:5432 -e POSTGRES_PASSWORD=test docker.io/library/postgres:16.16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6 >/dev/null
 	@for i in $$(seq 1 30); do \
 	  if $(DOCKER) exec briihass-pg-test pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then break; fi; \
 	  sleep 1; \

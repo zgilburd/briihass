@@ -3,9 +3,6 @@ name: Test
 # PR and main-branch checks: gofmt, go vet, go test -race (all packages,
 # including the Postgres store suite against a throwaway postgres:16), and
 # govulncheck.
-# setup-go is v7.1.0 here (GitHub-hosted runners). A self-hosted-runner
-# copy of this workflow stays on v6.5.0 because v7 doesn't run on that
-# runner. The difference is intentional.
 on:
   pull_request:
   push:
@@ -28,7 +25,7 @@ jobs:
     timeout-minutes: 12
     services:
       postgres:
-        image: postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+        image: postgres:16.16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
         env:
           POSTGRES_PASSWORD: test
         ports:
@@ -88,4 +85,4 @@ jobs:
           go-version-file: go.mod
 
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
