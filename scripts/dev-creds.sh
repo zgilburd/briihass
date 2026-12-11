@@ -16,8 +16,9 @@
 #   --print   Echo a `set -a; source <path>; set +a` line you can eval to
 #             load creds into the current shell.
 #
-# This script intentionally does NOT support encryption, intended for dev/test
-# only. If you want your credentials to be safe, store them safely in k8s.
+# This script intentionally does NOT support encryption. If you want creds
+# encrypted at rest, encrypt your home dir / your laptop's disk — the same
+# defense applies to every other secret on the machine.
 
 set -euo pipefail
 

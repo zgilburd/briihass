@@ -80,6 +80,20 @@ type Options struct {
 	// PresenceSubmit is called once per parsed iBeacon sighting.
 	PresenceSubmit func(presence.Sighting)
 
+	// OnIngest is called once per well-formed /ingest POST (after JSON
+	// decode, before any PresenceSubmit for that POST), whether or not it
+	// carries a tracked beacon. Drives ingest-freshness detection: the
+	// engine's silence freeze and the bridge "Ingest OK" watchdog.
+	// Optional; nil-safe.
+	OnIngest func()
+
+	// OnIngestDone is called once per POST that fired OnIngest, after the
+	// last PresenceSubmit for that POST (deferred, so it also runs if the
+	// handler bails early). Lets the presence engine close a zero-length
+	// post-outage catch-up window only after the recovering POST's own
+	// sightings were applied. Optional; nil-safe.
+	OnIngestDone func()
+
 	// OnHeartbeat is called once per /heartbeat POST with the parsed
 	// gateway-online and gateway-offline lists.
 	OnHeartbeat func(online, offline []string)
@@ -247,7 +261,11 @@ func clientIP(r *http.Request) string {
 
 // readBody applies gunzip if the request is Content-Encoding: gzip
 // (vRIoT always sets this; the conditional is for testability).
-// Caps at MaxBodyBytes post-decode. Returns the plaintext along with
+// The wire body is capped at 4×MaxBodyBytes; exceeding that is a read
+// error for both encodings. A plain (non-gzip) body has no further cap.
+// A gzip body's decompressed output is capped at MaxBodyBytes: a larger
+// one is silently truncated (no size error), so it surfaces downstream as
+// a JSON parse failure (400) for that POST. Returns the plaintext along with
 // the raw wire bytes (gzipped if so encoded) — the raw bytes are what
 // gets stored in raw_posts when capture is enabled.
 func (s *Server) readBody(r *http.Request, endpoint string) (plain, raw []byte, err error) {
@@ -264,8 +282,10 @@ func (s *Server) readBody(r *http.Request, endpoint string) (plain, raw []byte, 
 			return nil, raw, fmt.Errorf("gzip new reader: %w", gerr)
 		}
 		plain, err = io.ReadAll(io.LimitReader(gr, s.opts.MaxBodyBytes))
-		// gzip.Reader.Close returns the trailing-CRC validation error;
-		// not checking it lets a truncated upload read as success.
+		// The gzip trailer (CRC-32 + size) is validated only when the
+		// reader hits EOF, so ReadAll surfaces a corrupt or truncated
+		// stream as an error here. Close does NOT re-check it; when
+		// LimitReader stops short of EOF the trailer is never checked.
 		if cerr := gr.Close(); cerr != nil && err == nil {
 			err = cerr
 		}
@@ -313,6 +333,13 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		s.opts.Logger.Warn("/ingest json", "err", err)
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
+	}
+
+	if s.opts.OnIngest != nil {
+		s.opts.OnIngest()
+	}
+	if s.opts.OnIngestDone != nil {
+		defer s.opts.OnIngestDone()
 	}
 
 	ap := strings.ToLower(p.GatewayEUID)
@@ -376,7 +403,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		// (year 0001), which the retention prune would sweep on the next
 		// tick AND which would blow up the EWMA decay math in the engine
 		// (now.Sub(year0001) ≈ 2k years → instant floor → arrival never
-		// publishes — arrival SLO hazard).
+		// publishes — garage-door SLO hazard).
 		obsAt := msToTime(it.ev.Timestamp)
 		if obsAt.IsZero() {
 			obsAt = s.opts.NowFn().UTC()

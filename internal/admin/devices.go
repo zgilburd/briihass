@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +22,7 @@ import (
 )
 
 type devicesPage struct {
-	Commit        string
+	chromed
 	Now           time.Time
 	WindowN       int
 	WindowUnit    string
@@ -47,6 +48,23 @@ type devicesPage struct {
 	// banner instead of the page silently clearing.
 	OrphansReconciled int
 	ReconcileError    string
+
+	// Observed-list filters (GET kind=, q=). ObservedTotal counts the
+	// window before filtering; KindChips carry per-kind counts after the
+	// search filter.
+	WindowCapped  bool
+	Kind          string
+	Query         string
+	KindChips     []kindChip
+	ObservedTotal int
+}
+
+// kindChip is one kind filter link above the observed table.
+type kindChip struct {
+	Label  string
+	Count  int
+	Href   string
+	Active bool
 }
 
 type deviceRow struct {
@@ -61,6 +79,14 @@ type deviceRow struct {
 	SightingCnt int64
 	Slug        string // "<kind>.<key>" — form value for promote/demote
 	PacketURL   string // URL-safe path to the packet detail view
+
+	KindLabel string
+	// HAState / StateClass: the tracker state Home Assistant has, for
+	// tracked rows the engine knows ("" otherwise).
+	HAState    string
+	StateClass string
+	// NotHeard: a tracked beacon with no sighting in the window.
+	NotHeard bool
 }
 
 func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
@@ -161,9 +187,11 @@ func (s *Server) reconcileOrphans(ctx context.Context) (int, error) {
 func (s *Server) renderDevices(w http.ResponseWriter, r *http.Request, notice, errMsg, rebuildErr string) {
 	n, unit, dur, label := parseWindow(r)
 	retention := s.retentionDays()
+	capped := false
 	if dur > time.Duration(retention)*24*time.Hour {
 		dur = time.Duration(retention) * 24 * time.Hour
-		label = fmt.Sprintf("%dd (capped to retention)", retention)
+		label = fmt.Sprintf("%dd", retention)
+		capped = true
 	}
 	since := time.Now().Add(-dur)
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -176,8 +204,7 @@ func (s *Server) renderDevices(w http.ResponseWriter, r *http.Request, notice, e
 		// like "no devices have been seen recently" — a false negative
 		// in a UI an operator may act on (e.g. demote the wrong row).
 		s.opts.Logger.Error("admin devices list", "err", err)
-		s.render(w, "devices.html", devicesPage{
-			Commit:        s.opts.BuildCommit,
+		s.render(w, "devices.html", &devicesPage{
 			Now:           time.Now(),
 			WindowN:       n,
 			WindowUnit:    unit,
@@ -190,7 +217,6 @@ func (s *Server) renderDevices(w http.ResponseWriter, r *http.Request, notice, e
 	}
 
 	page := devicesPage{
-		Commit:        s.opts.BuildCommit,
 		Now:           time.Now(),
 		WindowN:       n,
 		WindowUnit:    unit,
@@ -216,9 +242,33 @@ func (s *Server) renderDevices(w http.ResponseWriter, r *http.Request, notice, e
 		}
 		page.ReconcileError = r.URL.Query().Get("reconcile_err")
 	}
-	if r.URL.Query().Get("resynced") == "1" && page.Notice == "" {
-		page.Notice = "Re-asserted HA discovery for all tracked devices."
+	q := r.URL.Query()
+	if page.Notice == "" {
+		switch {
+		case q.Get("resynced") == "1":
+			page.Notice = "Discovery re-sent to Home Assistant for every tracked beacon."
+		case q.Get("promoted") != "":
+			page.Notice = "Now tracking " + q.Get("promoted") + ". Its device appears in Home Assistant with its first presence update."
+		case q.Get("demoted") == "1":
+			page.Notice = "Stopped tracking " + nameOr(q.Get("name"), "the beacon") + ". Its device and entities were removed from Home Assistant."
+		case q.Get("demoted") == "nomqtt":
+			page.Notice = "Stopped tracking " + nameOr(q.Get("name"), "the beacon") + ". No MQTT publisher is wired, so its Home Assistant device will linger until removed by hand."
+		}
 	}
+	page.WindowCapped = capped
+	page.Kind = strings.ToLower(strings.TrimSpace(q.Get("kind")))
+	page.Query = strings.TrimSpace(q.Get("q"))
+	needle := strings.ToLower(page.Query)
+
+	snap := s.opts.Engine.Snapshot()
+	view := s.haView()
+	live := make(map[string]presence.BeaconSnapshot, len(snap.Beacons))
+	for _, b := range snap.Beacons {
+		live[b.Beacon.Slug()] = b
+	}
+	kindCount := map[string]int{}
+	heard := map[string]deviceRow{} // tracked rows with a sighting in the window
+
 	for _, d := range devs {
 		key, ok := d.Domain()
 		if !ok {
@@ -238,14 +288,30 @@ func (s *Server) renderDevices(w http.ResponseWriter, r *http.Request, notice, e
 			SightingCnt: d.SightingCnt,
 			Slug:        key.Slug(),
 			PacketURL:   packetURL(key),
+			KindLabel:   kindLabel(d.Kind),
 		}
 		if d.Tracked {
-			page.Tracked = append(page.Tracked, row)
-		} else {
-			page.Observed = append(page.Observed, row)
+			heard[row.Slug] = row
+			continue
+		}
+		page.ObservedTotal++
+		if needle != "" && !rowMatches(row, needle) {
+			continue
+		}
+		kindCount[d.Kind]++
+		if page.Kind != "" && d.Kind != page.Kind {
+			continue
+		}
+		page.Observed = append(page.Observed, row)
+	}
+	page.KindChips = kindChips(kindCount, page.Kind, n, unit, page.Query)
+	page.Tracked = s.trackedRows(ctx, &page, heard)
+	for i := range page.Tracked {
+		if b, ok := live[page.Tracked[i].Slug]; ok {
+			page.Tracked[i].HAState, page.Tracked[i].StateClass = haState(b, view)
 		}
 	}
-	s.render(w, "devices.html", page)
+	s.render(w, "devices.html", &page)
 }
 
 func (s *Server) handleDevicePromote(w http.ResponseWriter, r *http.Request) {
@@ -351,13 +417,13 @@ func (s *Server) handleDeviceDemote(w http.ResponseWriter, r *http.Request) {
 				err.Error())
 			return
 		}
-		notice = "demoted"
+		notice = "1"
 	} else {
 		s.opts.Logger.Warn("demote: no MQTT remover wired; HA entity will linger until manual cleanup")
-		notice = "demoted (no MQTT remover wired)"
+		notice = "nomqtt"
 	}
 	s.opts.Logger.Info("beacon demoted", "slug", key.Slug())
-	http.Redirect(w, r, "/admin/devices?demoted="+url.QueryEscape(notice), http.StatusSeeOther)
+	http.Redirect(w, r, "/admin/devices?"+url.Values{"demoted": {notice}, "name": {strings.TrimSpace(r.FormValue("name"))}}.Encode(), http.StatusSeeOther)
 }
 
 // rebuildEngineTopology reads the current allowlist + zones from the
@@ -407,7 +473,7 @@ func packetURL(key ids.BeaconKey) string {
 // ----- Packet detail view -----
 
 type packetsPage struct {
-	Commit       string
+	chromed
 	Now          time.Time
 	Kind         string
 	Key          string
@@ -429,7 +495,8 @@ type packetRow struct {
 	LocalName  string
 	Identity   string // kind.key derived from the raw advert, when decodable
 	RawHex     string
-	TLV        []parser.TLVRecord
+	Segments   []hexSegment // RawHex split by AD structure, for colouring
+	TLV        []packetTLV
 	TLVNotice  string
 	RawPostID  *int64
 }
@@ -462,10 +529,9 @@ func (s *Server) handleDevicePackets(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	obs, err := s.opts.Devices.ListObservationsForDevice(ctx, string(key.Kind()), key.Key(), 200)
 	page := packetsPage{
-		Commit: s.opts.BuildCommit,
-		Now:    time.Now(),
-		Kind:   string(key.Kind()),
-		Key:    key.Key(),
+		Now:  time.Now(),
+		Kind: string(key.Kind()),
+		Key:  key.Key(),
 	}
 	if err != nil {
 		// Render error-only: continuing to ListBeacons + raw-hex
@@ -475,7 +541,7 @@ func (s *Server) handleDevicePackets(w http.ResponseWriter, r *http.Request) {
 		// "no recent packets" rather than "DB error".
 		s.opts.Logger.Error("admin packets list", "err", err)
 		page.Error = "list observations: " + err.Error()
-		s.render(w, "packets.html", page)
+		s.render(w, "packets.html", &page)
 		return
 	}
 	if len(obs) > 0 {
@@ -522,7 +588,7 @@ func (s *Server) handleDevicePackets(w http.ResponseWriter, r *http.Request) {
 			if werr != nil {
 				row.TLVNotice = werr.Error()
 			} else {
-				row.TLV = walk.Records
+				row.Segments, row.TLV = hexSegments(walk.Bytes, walk.Records)
 				if walk.Err != "" {
 					row.TLVNotice = walk.Err
 				}
@@ -532,13 +598,13 @@ func (s *Server) handleDevicePackets(w http.ResponseWriter, r *http.Request) {
 		}
 		page.Observations = append(page.Observations, row)
 	}
-	s.render(w, "packets.html", page)
+	s.render(w, "packets.html", &page)
 }
 
 // ----- Raw POST envelope view -----
 
 type rawPostPage struct {
-	Commit       string
+	chromed
 	ID           int64
 	ReceivedAt   time.Time
 	Endpoint     string
@@ -575,7 +641,6 @@ func (s *Server) handleRawPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page := rawPostPage{
-		Commit:     s.opts.BuildCommit,
 		ID:         p.ID,
 		ReceivedAt: p.ReceivedAt,
 		Endpoint:   p.Endpoint,
@@ -628,7 +693,7 @@ func (s *Server) handleRawPost(w http.ResponseWriter, r *http.Request) {
 			page.DecodeNotice = "body did not parse as JSON: " + jerr.Error()
 		}
 	}
-	s.render(w, "post.html", page)
+	s.render(w, "post.html", &page)
 }
 
 // ----- helpers -----
@@ -668,4 +733,150 @@ func parseWindow(r *http.Request) (n int, unit string, dur time.Duration, label 
 		label = fmt.Sprintf("%dd", n)
 	}
 	return n, unit, dur, label
+}
+
+// hexSegment is a run of advert bytes rendered as one coloured block.
+type hexSegment struct {
+	Hex   string // "02 01 06"
+	Class string // seg-a..seg-d, cycling per AD structure; "" for bytes no structure covers
+}
+
+// packetTLV is a decoded AD structure plus the colour of its bytes.
+type packetTLV struct {
+	parser.TLVRecord
+	Class string
+}
+
+var segClasses = []string{"seg-a", "seg-b", "seg-c", "seg-d"}
+
+// hexSegments splits the advert into one segment per AD structure (length
+// byte, type byte and value), colour-matched to its decoded row. Bytes no
+// record covers (zero padding, or a truncated tail) form uncoloured runs.
+func hexSegments(buf []byte, recs []parser.TLVRecord) ([]hexSegment, []packetTLV) {
+	spaced := func(b []byte) string {
+		parts := make([]string, len(b))
+		for i, c := range b {
+			parts[i] = fmt.Sprintf("%02X", c)
+		}
+		return strings.Join(parts, " ")
+	}
+	var segs []hexSegment
+	tlv := make([]packetTLV, 0, len(recs))
+	pos := 0
+	for i, r := range recs {
+		end := r.Offset + 2 + r.Length // length byte + type byte + value
+		if r.Offset < pos || end > len(buf) {
+			continue // defensive: the walker never produces these
+		}
+		if r.Offset > pos {
+			segs = append(segs, hexSegment{Hex: spaced(buf[pos:r.Offset])})
+		}
+		cls := segClasses[i%len(segClasses)]
+		segs = append(segs, hexSegment{Hex: spaced(buf[r.Offset:end]), Class: cls})
+		tlv = append(tlv, packetTLV{TLVRecord: r, Class: cls})
+		pos = end
+	}
+	if pos < len(buf) {
+		segs = append(segs, hexSegment{Hex: spaced(buf[pos:])})
+	}
+	return segs, tlv
+}
+
+func nameOr(name, fallback string) string {
+	if name == "" {
+		return fallback
+	}
+	return name
+}
+
+// rowMatches is the observed-list search: a case-insensitive substring of
+// the key, the local name or the last AP's name.
+func rowMatches(r deviceRow, needle string) bool {
+	for _, h := range []string{r.Key, r.Name, r.LastAPName, r.KindLabel} {
+		if strings.Contains(strings.ToLower(h), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// kindChipOrder fixes the chip order; unknown kinds follow alphabetically.
+var kindChipOrder = []string{"ibeacon", "eddystone_uid", "eddystone_url", "name", "mfg"}
+
+func kindChips(counts map[string]int, active string, n int, unit, query string) []kindChip {
+	href := func(kind string) string {
+		v := url.Values{"window_n": {strconv.Itoa(n)}, "window_unit": {unit}}
+		if query != "" {
+			v.Set("q", query)
+		}
+		if kind != "" {
+			v.Set("kind", kind)
+		}
+		return "/admin/devices?" + v.Encode()
+	}
+	total := 0
+	for _, c := range counts {
+		total += c
+	}
+	chips := []kindChip{{Label: "All", Count: total, Href: href(""), Active: active == ""}}
+	seen := map[string]bool{}
+	add := func(k string) {
+		if seen[k] || (counts[k] == 0 && k != active) {
+			return
+		}
+		seen[k] = true
+		chips = append(chips, kindChip{Label: kindLabel(k), Count: counts[k], Href: href(k), Active: k == active})
+	}
+	for _, k := range kindChipOrder {
+		add(k)
+	}
+	var rest []string
+	for k := range counts {
+		rest = append(rest, k)
+	}
+	sort.Strings(rest)
+	for _, k := range rest {
+		add(k)
+	}
+	if active != "" && !seen[active] {
+		add(active)
+	}
+	return chips
+}
+
+// trackedRows lists every tracked beacon from the allowlist, not just the
+// ones heard in the window: an away beacon must still show its state and
+// a way to stop tracking it. Window stats are joined in where present. If
+// the allowlist can't be read, fall back to the heard rows and say so.
+func (s *Server) trackedRows(ctx context.Context, page *devicesPage, heard map[string]deviceRow) []deviceRow {
+	beacons, err := s.opts.Devices.ListBeacons(ctx)
+	if err != nil {
+		s.opts.Logger.Error("admin devices: list tracked beacons", "err", err)
+		msg := "list tracked beacons: " + err.Error() + " (showing only beacons heard in the window)"
+		if page.Error != "" {
+			msg = page.Error + "; " + msg
+		}
+		page.Error = msg
+		rows := make([]deviceRow, 0, len(heard))
+		for _, r := range heard {
+			rows = append(rows, r)
+		}
+		sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
+		return rows
+	}
+	rows := make([]deviceRow, 0, len(beacons))
+	for _, b := range beacons {
+		slug := b.Key.Slug()
+		row, ok := heard[slug]
+		if !ok {
+			row = deviceRow{
+				Kind: string(b.Key.Kind()), Key: b.Key.Key(), Slug: slug,
+				PacketURL: packetURL(b.Key), KindLabel: kindLabel(string(b.Key.Kind())), NotHeard: true,
+			}
+		}
+		row.Name = b.Name // the allowlist is the source of truth for the name
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
+	return rows
 }

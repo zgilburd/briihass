@@ -7,11 +7,13 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"briihass/internal/config"
 	"briihass/internal/ids"
 	"briihass/internal/presence"
 
@@ -32,15 +34,29 @@ import (
 // anonymous, but the broker accepts anything.
 func startBroker(t *testing.T) (addr string, stop func()) {
 	t.Helper()
+	addr = freeAddr(t)
+	return addr, startBrokerAt(t, addr)
+}
+
+// freeAddr reserves and releases a localhost port for a broker started
+// later (or never) on it.
+func freeAddr(t *testing.T) string {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	addr = lis.Addr().String()
+	addr := lis.Addr().String()
 	if err := lis.Close(); err != nil {
 		t.Fatalf("close listener: %v", err)
 	}
+	return addr
+}
 
+// startBrokerAt starts the embedded broker on a fixed address (used to
+// bring a broker up, or back, where a publisher is already pointed).
+func startBrokerAt(t *testing.T, addr string) (stop func()) {
+	t.Helper()
 	server := mochi.New(&mochi.Options{InlineClient: true})
 	_ = server.AddHook(new(mochiauth.AllowHook), nil)
 	tcp := mochilisteners.NewTCP(mochilisteners.Config{
@@ -63,7 +79,47 @@ func startBroker(t *testing.T) (addr string, stop func()) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	return addr, func() { _ = server.Close() }
+	return func() { closeBrokerBounded(t, server) }
+}
+
+// closeBrokerBounded closes the in-process mochi broker but never hangs the
+// test binary. mochi v2.7.9 can deadlock in Server.Close when a client is
+// attaching concurrently (GetByListener holds clients.RLock and re-enters
+// Len() -> RLock while attachClient's Delete waits for the write lock).
+// Tests disconnect their paho clients before this runs; we then wait for
+// the broker-side teardown to settle, and the Close timeout is a backstop
+// so a stray client costs a log line, not a 10-minute test timeout.
+func closeBrokerBounded(t *testing.T, server *mochi.Server) {
+	t.Helper()
+	// Wait (bounded) for client teardown to finish first: the Delete that
+	// deadlocks against Close is a clean-session client's disconnect
+	// cleanup, which runs asynchronously after the paho side disconnects.
+	// Persistent-session clients are never Deleted, so they only need to
+	// be Closed.
+	drained := func() bool {
+		for _, cl := range server.Clients.GetAll() {
+			if cl.Net.Listener == mochi.LocalListener {
+				continue // the inline client
+			}
+			if cl.Properties.Clean || !cl.Closed() {
+				return false
+			}
+		}
+		return true
+	}
+	for deadline := time.Now().Add(2 * time.Second); !drained() && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = server.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Log("mochi broker Close did not return within 5s; abandoning it")
+	}
 }
 
 // recorder subscribes to every topic and captures messages by topic.
@@ -245,7 +301,7 @@ func TestBuildDeviceDiscovery(t *testing.T) {
 	// The area sensor is always present and reads value_json.area from the
 	// telemetry topic (the AP-derived location the tracker state dropped).
 	area, ok := d.Components[entity+"_area"]
-	if !ok || area.Platform != "sensor" || area.ValueTemplate != "{{ value_json.area }}" {
+	if !ok || area.Platform != "sensor" || area.ValueTemplate != "{{ value_json.area | default(none) }}" {
 		t.Errorf("area component = %+v", area)
 	}
 	if area.StateTopic != telemetryTopic(ev.Beacon) {
@@ -301,15 +357,15 @@ func TestBuildState(t *testing.T) {
 }
 
 func TestTrackerState(t *testing.T) {
-	if got := trackerState(presence.PresenceState("zone_a")); got != "home" {
+	if got := trackerState(presence.PresenceEvent{State: "zone_a"}); got != "home" {
 		t.Errorf("trackerState(zone_a) = %q, want home", got)
 	}
 	// A second distinct zone label must also map to home, so the
 	// "any zone ⇒ home" invariant can't regress into a per-label special case.
-	if got := trackerState(presence.PresenceState("zone_b")); got != "home" {
+	if got := trackerState(presence.PresenceEvent{State: "zone_b"}); got != "home" {
 		t.Errorf("trackerState(zone_b) = %q, want home", got)
 	}
-	if got := trackerState(presence.NotHome); got != "not_home" {
+	if got := trackerState(presence.PresenceEvent{State: presence.NotHome}); got != "not_home" {
 		t.Errorf("trackerState(NotHome) = %q, want not_home", got)
 	}
 }
@@ -805,7 +861,7 @@ func TestPublisher_ResyncDiscovery(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	var fired atomic.Bool
-	p.OnHAOnline = func() { fired.Store(true) }
+	p.SetOnHAOnline(func() { fired.Store(true) })
 
 	// Seed a seen entry as if a device had been published.
 	p.mu.Lock()
@@ -927,6 +983,14 @@ func TestPublisher_RepublishOrphans(t *testing.T) {
 	defer cancel()
 	go p.Run(ctx)
 	defer p.Close()
+	// paho runs the connect handler (which clears seen, then publishes the
+	// bridge device) asynchronously; wait for it so it can't wipe the seen
+	// set after the events below are handled.
+	if !waitFor(t, 2*time.Second, func() bool {
+		return len(rec.snapshot()[bridgeDeviceConfigTopic("homeassistant")]) >= 1
+	}) {
+		t.Fatalf("setup: connect handler never ran")
+	}
 
 	// Publish two distinct beacons; both end up in seen.
 	beaconA := ids.MustNewIBeaconKey("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1", 1, 1)
@@ -942,10 +1006,13 @@ func TestPublisher_RepublishOrphans(t *testing.T) {
 	topicsA := devTopics(beaconA)
 	topicsB := devTopics(beaconB)
 	if !waitFor(t, 2*time.Second, func() bool {
+		// Wait on the state topics, not just config: handle() marks an
+		// entity seen only after the config (+ legacy clears) publish,
+		// and the state publish follows that, so this is race-free.
 		s := rec.snapshot()
-		return len(s[topicsA.Config]) >= 1 && len(s[topicsB.Config]) >= 1
+		return len(s[topicsA.State]) >= 1 && len(s[topicsB.State]) >= 1
 	}) {
-		t.Fatalf("setup: did not get initial config publishes")
+		t.Fatalf("setup: did not get initial state publishes")
 	}
 
 	// "known" lists only beaconA — beaconB is the orphan.
@@ -1073,4 +1140,290 @@ func TestPublisher_ConnectTimeoutReturnsError(t *testing.T) {
 	// Either "timed out" from the explicit WaitTimeout==false branch
 	// or a token error from paho's internal failure path is acceptable.
 	// We assert non-nil; the exact message wording is paho-internal.
+}
+
+// TestBuildDeviceDiscovery_OptionalFieldTemplatesGuarded pins the fix for
+// HA "'dict object' has no attribute ..." warnings: every
+// sensor reading an omitempty telemetry field must guard it with
+// default(none), so a missing key renders "None" (state unknown) instead
+// of an undefined-variable warning + a silently ignored empty payload.
+func TestBuildDeviceDiscovery_OptionalFieldTemplatesGuarded(t *testing.T) {
+	ev := sampleArrival()
+	entity := EntityID(ev.Beacon)
+	d := BuildDeviceDiscovery("homeassistant", ev, true, true)
+	want := map[string]string{
+		entity + "_rssi":        "{{ value_json.rssi | default(none) }}",
+		entity + "_voltage":     "{{ value_json.voltage | default(none) }}",
+		entity + "_temperature": "{{ value_json.temperature | default(none) }}",
+	}
+	for id, tmpl := range want {
+		c, ok := d.Components[id]
+		if !ok {
+			t.Fatalf("component %s missing", id)
+		}
+		if c.ValueTemplate != tmpl {
+			t.Errorf("%s value_template = %q, want %q", id, c.ValueTemplate, tmpl)
+		}
+	}
+}
+
+// TestBuildState_NotHomeOmitsRSSIButKeepsTelemetry pins the payload half
+// of the contract: away beacons drop rssi (sensor -> unknown via the
+// guarded template) but still carry last known voltage/temperature.
+func TestBuildState_NotHomeOmitsRSSIButKeepsTelemetry(t *testing.T) {
+	batt, temp := 3000, 21.5
+	ev := presence.PresenceEvent{
+		Beacon:       sampleArrival().Beacon,
+		State:        presence.NotHome,
+		RSSIEWMA:     -70,
+		BatteryMV:    &batt,
+		TemperatureC: &temp,
+		EmittedAt:    time.Now(),
+	}
+	raw, err := json.Marshal(BuildState(ev))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["rssi"]; ok {
+		t.Errorf("not_home payload must omit rssi: %s", raw)
+	}
+	if m["voltage"] != float64(3000) || m["temperature"] != 21.5 {
+		t.Errorf("not_home payload must keep last telemetry: %s", raw)
+	}
+}
+
+// TestBuildDeviceDiscovery_RequiresBridgeAndIngestAvailability pins the
+// stalled-ingest availability contract: every beacon device needs BOTH the LWT
+// topic and the ingest-freshness topic online (availability_mode all),
+// and telemetry sensors carry expire_after.
+func TestBuildDeviceDiscovery_RequiresBridgeAndIngestAvailability(t *testing.T) {
+	ev := sampleArrival()
+	d := BuildDeviceDiscovery("homeassistant", ev, true, true)
+	if d.AvailabilityMode != "all" {
+		t.Errorf("availability_mode = %q, want all", d.AvailabilityMode)
+	}
+	topics := map[string]bool{}
+	for _, a := range d.Availability {
+		topics[a.Topic] = true
+	}
+	if !topics[bridgeAvailabilityTopic] || !topics[ingestAvailabilityTopic] || len(topics) != 2 {
+		t.Errorf("availability topics = %v, want LWT + ingest", topics)
+	}
+	entity := EntityID(ev.Beacon)
+	for _, suffix := range []string{"_rssi", "_area", "_voltage", "_temperature"} {
+		if c := d.Components[entity+suffix]; c.ExpireAfter != sensorExpireAfterS {
+			t.Errorf("%s expire_after = %d, want %d", suffix, c.ExpireAfter, sensorExpireAfterS)
+		}
+	}
+	if c := d.Components[entity]; c.ExpireAfter != 0 {
+		t.Errorf("device_tracker must not carry expire_after, got %d", c.ExpireAfter)
+	}
+}
+
+// TestBuildBridgeDiscovery pins the bridge device: Ingest OK connectivity
+// binary_sensor gated ONLY on the LWT (so it can report an ingest outage).
+func TestBuildBridgeDiscovery(t *testing.T) {
+	d := BuildBridgeDiscovery()
+	if len(d.Availability) != 1 || d.Availability[0].Topic != bridgeAvailabilityTopic {
+		t.Errorf("bridge availability = %+v, want LWT only", d.Availability)
+	}
+	c, ok := d.Components[bridgeEntityID+"_ingest"]
+	if !ok || c.Platform != "binary_sensor" || c.DeviceClass != "connectivity" ||
+		c.StateTopic != bridgeIngestTopic || c.PayloadOn != "ON" || c.PayloadOff != "OFF" {
+		t.Errorf("ingest component = %+v", c)
+	}
+	if c.JSONAttributesTopic != bridgeTelemetryTopic {
+		t.Errorf("ingest json_attributes_topic = %q, want %q (timestamps ride as attributes)",
+			c.JSONAttributesTopic, bridgeTelemetryTopic)
+	}
+	// The former timestamp sensors churned HA's logbook; they must be
+	// published as platform-only removal stubs, nothing else.
+	for _, suffix := range []string{"_last_ingest", "_last_heartbeat"} {
+		ts, ok := d.Components[bridgeEntityID+suffix]
+		if !ok {
+			t.Errorf("%s removal stub missing", suffix)
+			continue
+		}
+		raw, err := json.Marshal(ts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(raw) != `{"p":"sensor"}` {
+			t.Errorf("%s = %s, want removal stub {\"p\":\"sensor\"}", suffix, raw)
+		}
+	}
+}
+
+// TestPublisher_IngestHealthPublishes drives SetIngestHealth against a
+// real broker: stale publishes offline/OFF, recovery online/ON, all
+// retained, and the connect handler asserts the bridge device.
+func TestPublisher_IngestHealthPublishes(t *testing.T) {
+	addr, stop := startBroker(t)
+	defer stop()
+	rec := newRecorder(t, addr)
+	defer rec.close()
+
+	p, err := New(Options{
+		BrokerURL: "tcp://" + addr, Username: "u", Password: "p",
+		ClientID: "pub-ingest-health", Logger: discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := p.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer p.Close()
+	// This test pins the "unavailable" outage mode (the original #30
+	// shape); the default "away" mode is covered by
+	// TestPublisher_IngestHealthPerOutageMode.
+	p.SetOutageMode(config.OutageUnavailable)
+
+	last := func(topic string) string {
+		s := rec.snapshot()[topic]
+		if len(s) == 0 {
+			return ""
+		}
+		return string(s[len(s)-1])
+	}
+	if !waitFor(t, 2*time.Second, func() bool {
+		return len(rec.snapshot()[bridgeDeviceConfigTopic("homeassistant")]) >= 1 &&
+			last(ingestAvailabilityTopic) == "online" && last(bridgeIngestTopic) == "ON"
+	}) {
+		t.Fatalf("connect handler did not assert bridge device + healthy ingest")
+	}
+
+	ts := time.Date(2026, 11, 12, 3, 0, 0, 0, time.UTC)
+	p.SetIngestHealth(IngestHealth{OK: false, LastIngest: ts})
+	if !waitFor(t, 2*time.Second, func() bool {
+		return last(ingestAvailabilityTopic) == "offline" && last(bridgeIngestTopic) == "OFF"
+	}) {
+		t.Fatalf("stale not published: avail=%q state=%q", last(ingestAvailabilityTopic), last(bridgeIngestTopic))
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		return strings.Contains(last(bridgeTelemetryTopic), `"ingest_ok":false`)
+	})
+	var tel map[string]any
+	if err := json.Unmarshal([]byte(last(bridgeTelemetryTopic)), &tel); err != nil || tel["last_ingest"] != "2026-11-12T03:00:00Z" || tel["ingest_ok"] != false {
+		t.Errorf("bridge telemetry = %q (err %v)", last(bridgeTelemetryTopic), err)
+	}
+
+	p.SetIngestHealth(IngestHealth{OK: true, LastIngest: ts.Add(time.Minute)})
+	if !waitFor(t, 2*time.Second, func() bool {
+		return last(ingestAvailabilityTopic) == "online" && last(bridgeIngestTopic) == "ON"
+	}) {
+		t.Fatalf("recovery not published")
+	}
+
+	// Throttle: a same-state republish re-sends availability + state but
+	// not the timestamp telemetry (recorder churn), until 60 s pass.
+	if !waitFor(t, 2*time.Second, func() bool {
+		return strings.Contains(last(bridgeTelemetryTopic), `"ingest_ok":true`)
+	}) {
+		t.Fatalf("recovery telemetry not published")
+	}
+	telBefore := len(rec.snapshot()[bridgeTelemetryTopic])
+	availBefore := len(rec.snapshot()[ingestAvailabilityTopic])
+	p.SetIngestHealth(IngestHealth{OK: true, LastIngest: ts.Add(2 * time.Minute)})
+	if !waitFor(t, 2*time.Second, func() bool {
+		return len(rec.snapshot()[ingestAvailabilityTopic]) > availBefore
+	}) {
+		t.Fatalf("same-state republish did not re-send availability")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(rec.snapshot()[bridgeTelemetryTopic]); n != telBefore {
+		t.Errorf("bridge telemetry re-sent within the throttle window (%d -> %d)", telBefore, n)
+	}
+	if !p.IngestHealth().OK {
+		t.Error("IngestHealth() not updated")
+	}
+}
+
+// TestPublisher_DemotedBeaconEventsDoNotResurrect pins audit #7: an event
+// that was already in flight when a beacon was demoted (queued behind the
+// remove, or emitted by a concurrent RepublishAll) must not re-publish a
+// retained discovery config after the remove wiped it. A re-promote makes
+// the beacon publish again.
+func TestPublisher_DemotedBeaconEventsDoNotResurrect(t *testing.T) {
+	addr, stop := startBroker(t)
+	defer stop()
+	rec := newRecorder(t, addr)
+	defer rec.close()
+
+	p, err := New(Options{
+		BrokerURL: "tcp://" + addr,
+		Username:  "u",
+		Password:  "p",
+		ClientID:  "pub-demote-race",
+		Logger:    discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var trackedMu sync.Mutex
+	tracked := true
+	p.SetIsTracked(func(presence.BeaconKey) bool {
+		trackedMu.Lock()
+		defer trackedMu.Unlock()
+		return tracked
+	})
+	setTracked := func(v bool) { trackedMu.Lock(); tracked = v; trackedMu.Unlock() }
+	if err := p.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	ev := sampleArrival()
+	topics := devTopics(ev.Beacon)
+	nonEmpty := func(msgs [][]byte) int {
+		n := 0
+		for _, b := range msgs {
+			if len(b) > 0 {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Queue the whole demote race BEFORE the drain goroutine runs so the
+	// ordering is deterministic: arrival, demote (topology applied, then
+	// remove enqueued), then a stale event that was still in flight.
+	p.Publish(ev)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go p.Run(ctx)
+	defer p.Close()
+	if !waitFor(t, 2*time.Second, func() bool { return nonEmpty(rec.snapshot()[topics.Config]) >= 1 }) {
+		t.Fatalf("expected initial config publish, got %v", rec.snapshot()[topics.Config])
+	}
+
+	setTracked(false) // admin demote: ApplyTopology runs before RemoveEntity
+	if err := p.RemoveEntity(context.Background(), ev.Beacon); err != nil {
+		t.Fatalf("RemoveEntity: %v", err)
+	}
+	p.Publish(ev) // in flight across the demote
+	if !waitFor(t, 2*time.Second, func() bool {
+		s := rec.snapshot()
+		return hasEmpty(s[topics.Config]) && hasEmpty(s[topics.State])
+	}) {
+		t.Fatalf("expected the remove's empty payloads, got config=%v", rec.snapshot()[topics.Config])
+	}
+	// Give a resurrecting publish ample time to land.
+	time.Sleep(300 * time.Millisecond)
+	cfg := rec.snapshot()[topics.Config]
+	if len(cfg) == 0 || len(cfg[len(cfg)-1]) != 0 {
+		t.Fatalf("device resurrected after demote: last config payload %q", cfg[len(cfg)-1])
+	}
+	if n := nonEmpty(cfg); n != 1 {
+		t.Fatalf("got %d non-empty config publishes, want only the pre-demote one", n)
+	}
+
+	setTracked(true) // re-promote
+	p.Publish(ev)
+	if !waitFor(t, 2*time.Second, func() bool { return nonEmpty(rec.snapshot()[topics.Config]) >= 2 }) {
+		t.Errorf("re-promoted beacon did not re-publish its config; got %v", rec.snapshot()[topics.Config])
+	}
 }

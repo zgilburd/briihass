@@ -1,15 +1,10 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>briihass — POST envelope #{{ .ID }}</title>
-<link rel="stylesheet" href="/admin-static/style.css">
+{{ template "head" . }}
 </head>
 <body>
-<header>
-  <h1>briihass <span class="muted">POST envelope #{{ .ID }}</span></h1>
-  {{ template "nav" "devices" }}
-</header>
+{{ template "top" . }}
+<main>
+<p class="crumbs"><a href="/admin/devices">Beacons</a> / POST body #{{ .ID }}</p>
+<div class="pagehead"><h1>POST body #{{ .ID }}</h1></div>
 
 <section>
   <p>
@@ -29,8 +24,7 @@
 </section>
 {{ end }}
 
-<footer>
-  <p class="muted small">briihass commit <code>{{ .Commit }}</code></p>
-</footer>
+</main>
+{{ template "foot" . }}
 </body>
 </html>

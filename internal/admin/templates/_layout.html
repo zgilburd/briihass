@@ -1,0 +1,39 @@
+{{/* Shared page chrome. Every page calls head, top and foot with its
+     own page struct; the chrome data lives in .Chrome (see chrome.go). */}}
+{{ define "head" -}}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>briihass · {{ .Chrome.Title }}</title>
+<link rel="stylesheet" href="/admin-static/style.css">
+{{- end }}
+
+{{ define "top" -}}
+<header class="top">
+  <a class="brand" href="/admin/status">briihass</a>
+  <nav class="nav" aria-label="Admin pages">
+    <a href="/admin/status"{{ if eq .Chrome.Nav "status" }} aria-current="page"{{ end }}>Status</a>
+    <a href="/admin/devices"{{ if eq .Chrome.Nav "devices" }} aria-current="page"{{ end }}>Beacons</a>
+    <a href="/admin/zones"{{ if eq .Chrome.Nav "zones" }} aria-current="page"{{ end }}>Areas</a>
+    <a href="/admin/tunables"{{ if eq .Chrome.Nav "tunables" }} aria-current="page"{{ end }}>Tuning</a>
+    <a href="/admin/settings"{{ if eq .Chrome.Nav "settings" }} aria-current="page"{{ end }}>Settings</a>
+  </nav>
+  {{ template "health" . }}
+</header>
+{{- end }}
+
+{{/* Always rendered (even empty) so Status's live refresh can swap it. */}}
+{{ define "health" -}}
+<div class="health" role="group" aria-label="Bridge health">
+  {{ range .Chrome.Health }}<span class="pill{{ if .Level }} {{ .Level }}{{ end }}"{{ if .Title }} title="{{ .Title }}"{{ end }}>{{ .Label }} <b>{{ .Value }}</b></span>
+  {{ end }}
+</div>
+{{- end }}
+
+{{ define "foot" -}}
+<footer>
+  <p>briihass build <code>{{ .Chrome.Commit }}</code></p>
+</footer>
+{{- end }}

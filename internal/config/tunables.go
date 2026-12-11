@@ -36,6 +36,66 @@ type DefaultsBlock struct {
 	StickyAfterArrivalS int     `yaml:"sticky_after_arrival_s"`
 	HysteresisDb        float64 `yaml:"hysteresis_db"`
 	ConfirmCount        int     `yaml:"confirm_count"`
+
+	// OutagePresenceState and RestoreCatchupS are GLOBAL-only (no
+	// per-beacon override): they govern what Home Assistant sees while the
+	// whole /ingest path is stale and during the catch-up window after it
+	// recovers. See ADR-0006 "outage presence state" addendum.
+	OutagePresenceState OutagePresenceState `yaml:"outage_presence_state"`
+	RestoreCatchupS     int                 `yaml:"restore_catchup_s"`
+}
+
+// OutagePresenceState selects what every tracked beacon reports to Home
+// Assistant once /ingest has been silent past the stale threshold.
+type OutagePresenceState string
+
+const (
+	// OutageAway (the default) publishes not_home on every tracker; the
+	// devices stay available. Recovery produces real not_home -> home
+	// edges, which fire arrival automations.
+	OutageAway OutagePresenceState = "away"
+	// OutageUnknown publishes HA's device_tracker reset payload so every
+	// tracker reads "unknown"; the devices stay available.
+	OutageUnknown OutagePresenceState = "unknown"
+	// OutageUnavailable takes briihass/bridge/ingest_availability offline so
+	// every beacon device reads "unavailable" (the original stalled-ingest
+	// behavior).
+	OutageUnavailable OutagePresenceState = "unavailable"
+	// OutageHold changes nothing in HA: trackers keep their last state and
+	// stay available; the bridge "Ingest OK" sensor is the only signal.
+	OutageHold OutagePresenceState = "hold"
+)
+
+// DefaultOutagePresenceState / DefaultRestoreCatchupS are applied when a
+// seed YAML omits the keys (and are the Postgres column defaults).
+const (
+	DefaultOutagePresenceState = OutageAway
+	DefaultRestoreCatchupS     = 5
+)
+
+// OutagePresenceStates lists every valid mode in display order.
+func OutagePresenceStates() []OutagePresenceState {
+	return []OutagePresenceState{OutageAway, OutageUnknown, OutageUnavailable, OutageHold}
+}
+
+// Valid reports whether s is a known mode. The empty string is NOT valid
+// here; use Effective to map it to the default.
+func (s OutagePresenceState) Valid() bool {
+	switch s {
+	case OutageAway, OutageUnknown, OutageUnavailable, OutageHold:
+		return true
+	}
+	return false
+}
+
+// Effective maps the empty string (a struct literal that never set the
+// field) to DefaultOutagePresenceState; every other value is returned
+// unchanged.
+func (s OutagePresenceState) Effective() OutagePresenceState {
+	if s == "" {
+		return DefaultOutagePresenceState
+	}
+	return s
 }
 
 // Overrides is a partial DefaultsBlock; only non-nil fields override.
@@ -65,7 +125,13 @@ func LoadTunables(path string) (*Tunables, error) {
 
 // ParseTunables is LoadTunables without the file I/O.
 func ParseTunables(raw []byte) (*Tunables, error) {
-	var t Tunables
+	// Pre-fill the global-only outage knobs so a seed that predates them
+	// (or simply omits them) gets the documented defaults rather than the
+	// zero value (restore_catchup_s 0 would silently disable catch-up).
+	t := Tunables{Defaults: DefaultsBlock{
+		OutagePresenceState: DefaultOutagePresenceState,
+		RestoreCatchupS:     DefaultRestoreCatchupS,
+	}}
 	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
 	dec.KnownFields(true)
 	if err := dec.Decode(&t); err != nil {
@@ -123,8 +189,18 @@ func validateDefaults(d DefaultsBlock) error {
 	if d.ConfirmCount < 1 {
 		return fmt.Errorf("confirm_count %d must be >= 1", d.ConfirmCount)
 	}
+	if !d.OutagePresenceState.Effective().Valid() {
+		return fmt.Errorf("outage_presence_state %q must be one of away, unknown, unavailable, hold", d.OutagePresenceState)
+	}
+	if d.RestoreCatchupS < 0 || d.RestoreCatchupS > MaxRestoreCatchupS {
+		return fmt.Errorf("restore_catchup_s %d must be in [0, %d] (0 disables)", d.RestoreCatchupS, MaxRestoreCatchupS)
+	}
 	return nil
 }
+
+// MaxRestoreCatchupS bounds the restoration catch-up window. Beyond a few
+// minutes the "outage state" would be masking real presence for no gain.
+const MaxRestoreCatchupS = 600
 
 func validateOverrides(o Overrides) error {
 	if o.Alpha != nil && (*o.Alpha <= 0 || *o.Alpha > 1) {

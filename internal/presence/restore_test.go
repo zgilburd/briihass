@@ -95,3 +95,39 @@ func TestRestoreState_IgnoresNotHomeAndUntracked(t *testing.T) {
 		}
 	}
 }
+
+// TestRestoreState_RestoresTelemetry pins that last known battery /
+// temperature survive a restart for every tracked beacon, including
+// not_home ones, so the first post-boot publish still declares the HA
+// voltage/temperature components (telemetry persistence). Zone handling is unchanged:
+// the not_home snapshot is not counted as a restored zone.
+func TestRestoreState_RestoresTelemetry(t *testing.T) {
+	e, _, out := newEngine(t, twoZoneTopology(), baseTunables())
+	batt, temp := 2950, 18.25
+
+	n := e.RestoreState([]BeaconSnapshot{
+		{Beacon: beaconA, CurrentZone: "", BatteryMV: &batt, TemperatureC: &temp},
+	})
+	if n != 0 {
+		t.Fatalf("RestoreState returned %d, want 0 (not_home zone is not restored)", n)
+	}
+
+	e.RepublishAll()
+	evs := drain(out)
+	if len(evs) != 1 {
+		t.Fatalf("want 1 event, got %d: %+v", len(evs), evs)
+	}
+	ev := evs[0]
+	if ev.State != NotHome {
+		t.Errorf("State = %q, want not_home", ev.State)
+	}
+	if ev.BatteryMV == nil || *ev.BatteryMV != batt {
+		t.Errorf("BatteryMV = %v, want %d", ev.BatteryMV, batt)
+	}
+	if ev.TemperatureC == nil || *ev.TemperatureC != temp {
+		t.Errorf("TemperatureC = %v, want %v", ev.TemperatureC, temp)
+	}
+	if snap := e.Snapshot(); snap.Beacons[0].BatteryMV == nil || *snap.Beacons[0].BatteryMV != batt {
+		t.Errorf("snapshot BatteryMV = %v, want %d (must round-trip to the next persist)", snap.Beacons[0].BatteryMV, batt)
+	}
+}

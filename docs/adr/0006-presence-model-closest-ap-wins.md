@@ -106,8 +106,8 @@ moves through multi-path/line-of-sight changes, possibly dropping below the
 floor briefly before rising again. Without the sticky window, the bridge would
 publish arrival → not_home → arrival in rapid succession. Even if HA's
 automation conditions absorbed the flap and didn't fire spuriously, the
-user-visible cost is delayed arrival handling while the state churns. The user
-has explicitly called out this anti-pattern: "prevent flipping to not_home."
+user-visible cost is delayed arrival handling while the state churns. Design
+goal: never flip to `not_home` during an arrival.
 
 **Mechanism:** when the bridge publishes an arrival, it records
 `last_arrival_ts`. The bridge-wide `not_home` decision becomes:
@@ -283,6 +283,13 @@ Untracked beacons drop silently with a counter increment
 </details>
 
 ## MQTT publish topic schema
+
+> **Superseded.** This table is the original (pre-Phase 4) design. The
+> current topics are device-based discovery under
+> `homeassistant/device/<entity-id>/config` with `briihass/<entity-id>/state`
+> and `/telemetry` (ADR-0002 Phase 4 and Phase 5 addenda); see the topic
+> table in [ARCHITECTURE.md](../../ARCHITECTURE.md). The `briihass/health`
+> row was never implemented.
 
 `<id>` = `<uuid_without_dashes>_<major>_<minor>`, lowercased.
 
@@ -474,9 +481,16 @@ away mid-deploy, the exact regression the sticky-arrival window exists to
 prevent.
 
 - A `presence_state` row per tracked `(kind, key)` records the last
-  published zone, the backing AP, and the arrival timestamp. It is
+  published zone, the backing AP, the arrival timestamp, and (since
+  2026-11) the last known battery/temperature telemetry. It is
   full-replaced on a periodic flush (~5 s) and once more in the shutdown
   drain so the freshest zones survive a graceful SIGTERM.
+- Restored battery/temperature are last-known values with no expiry: they
+  persist across restarts until a newer TLM frame replaces them.
+- Telemetry is restored for every tracked row, `not_home` included, so the
+  first post-boot publish still declares the HA voltage/temperature
+  components; without it a restart shrank the device config and HA deleted
+  those entities until the next TLM frame.
 - On boot, `Engine.RestoreState` re-asserts the zone **before the ingest
   listener binds**, so the pod is never Ready-but-cold. A load failure
   degrades to the prior cold start rather than blocking ingest on the
@@ -512,3 +526,168 @@ publishes immediately, now as a `not_home → home` tracker edge plus the area
 sensor flip. The sticky-arrival window, EWMA + linear decay, hysteresis, and
 warm-boot restore are byte-identical — only the outbound string representation
 changed.
+
+## Addendum (2026-11): ingest-silence freeze
+
+Decay is driven by the engine clock, so total ingest silence used to read
+as "every beacon left". The engine now tracks the last `/ingest` POST
+(`Engine.NoteIngest`, called once per POST before its sightings). When
+there has been no POST for longer than `BRIIHASS_INGEST_FREEZE_AFTER`
+(default 5 s, well under any `t_away_max_s`), `Tick` stops running, so no
+departures are evaluated. On the next POST, every per-AP sighting clock
+and every sticky-arrival clock is shifted forward by the length of the
+silence, minus the `freeze_after` window (Tick kept running during that
+window, so its decay was real and is kept). The state machine resumes
+exactly where it froze: no mass departure on recovery, and no phantom
+re-arrival of a beacon that genuinely left inside the pre-freeze window.
+Boot is not silence. `Engine.StartIngestClock` re-seeds the reference
+right before the ingest listener binds. The admin snapshot's per-AP
+"last sighting" times move with the shift. Arrivals are unaffected because they
+need sightings, and sightings imply ingest. The HA side of the same
+outage, where devices go unavailable after 30 s, is ADR-0002's ingest
+availability addendum.
+
+## Addendum (2026-11-12): outage presence state + restoration catch-up
+
+The #30 freeze resumes the frozen state machine on recovery. For gaps
+under the stale threshold (`BRIIHASS_INGEST_STALE_AFTER`, 30 s) that is
+still exactly what happens. Past it, resuming is wrong in a different way:
+a car that left during a five-minute outage would come back as its frozen
+`home`, then decay to `not_home` later, flapping HA
+`<outage state> → home → not_home`. Two global tunables (no per-beacon
+override; `tunables_defaults` columns) now govern a stale outage:
+
+- **`outage_presence_state`** (`away` default | `unknown` | `unavailable` |
+  `hold`): once ingest has been silent past the stale threshold
+  (`Engine.SetIngestOutageAfter`, `BRIIHASS_INGEST_STALE_AFTER`), `Tick`
+  marks every beacon *outage-held* and emits its outage representation
+  (`PresenceEvent.Outage`; nothing in `hold`). Held beacons are skipped by
+  Tick recompute and by ApplyTopology's synthetic emit; RepublishAll (the
+  telemetry pump) re-asserts the outage representation. The mode is read
+  live, so an admin change mid-outage re-publishes held beacons in the new
+  representation. HA mapping is ADR-0002's outage addendum. The engine's
+  outage flag is the **only** staleness timer: the watchdog behind the
+  bridge "Ingest OK" sensor reports `Engine.OutageStatus` rather than
+  timing ingest itself, so a POST straddling the threshold can't leave HA
+  showing ingest stale while the engine never entered the outage (or the
+  reverse); "Ingest OK" may trail the engine by one 1 s watchdog check.
+  Known, accepted gap: if the engine enters the outage on a Tick and a POST
+  ends it before the watchdog's next 1 s check, "Ingest OK" never goes
+  `OFF` for that sub-second outage (the watchdog only sees fresh before and
+  after). The engine still runs the full outage + catch-up for it, so
+  tracker state is correct; only the bridge sensor misses the blip.
+- **`restore_catchup_s`** (default 5, 0..600): the first POST after a stale
+  outage opens the catch-up window (`NoteIngest`). A held beacon's FIRST
+  sighting discards its pre-outage RF state (per-AP EWMAs, zone,
+  candidates; the frozen zone is kept aside for hold mode, the admin view
+  and persistence). It stays HELD — still showing the outage state — until
+  post-recovery sightings resolve it present (an arrival in a mapped
+  zone), which publishes its true state at once with a fresh sticky window
+  (invariant 1 holds). A sighting that doesn't resolve it (below the
+  presence floor, unmapped AP) publishes nothing. Only the window closing
+  forces `not_home`: every beacon still held is sent straight to
+  `not_home` with its RF state discarded, so frozen pre-outage EWMAs can't
+  resurrect it later. Releasing a weak or unmapped sighting early as
+  `not_home` would flap `not_home → home` when a closer AP's POST lands a
+  moment later (review of #33).
+- **Size the window above the slowest AP's POST interval.** Each `/ingest`
+  POST carries one gateway's scans. A car whose only nearby AP doesn't POST
+  within the window is forced `not_home` and then goes `home` on that AP's
+  next POST. The admin help text says so; the default (5 s) assumes
+  ~1–2 POSTs/s per AP.
+- **The window never closes while ingest is frozen**, and the frozen part
+  of a gap is excluded from it (`catchupStart` shifts with the other
+  clocks): one recovering POST followed by renewed silence must not force
+  `not_home` off a dead ingest path.
+- **Held state survives restarts.** `presence_state.outage_held` persists
+  the flag (with the frozen zone). `RestoreState` re-holds those beacons
+  and boots the engine still in the outage, so a pod restarted mid-outage
+  republishes the outage state, not the frozen zone (which under `away`
+  would be a false `not_home → home` edge), and its first POST opens the
+  catch-up window. A beacon promoted (ApplyTopology) during an outage or
+  catch-up is held like the rest. The admin Live view shows held beacons as
+  `outage-held`, not in their frozen zone. Invariant 2 (sticky suppresses
+  `not_home`) does not apply to these beacons: their sticky window belongs
+  to pre-outage time and their absence is now confirmed by live ingest.
+- **Window 0 / arming.** The window closes only after the recovering POST
+  has been fully submitted (ingest `OnIngestDone` → `Engine.NoteIngestDone`),
+  so with 0 a beacon in that very POST is never forced away first (which in
+  `hold` mode would flap `home → not_home → home`). A safety net closes an
+  un-armed window `catchupArmGrace` (10 s) after it would have.
+- Re-going stale during catch-up re-holds every beacon. Outage handling is
+  off unless `SetIngestOutageAfter` is called (tests, callers without a
+  watchdog keep the plain #30 freeze).
+- **Freeze and outage are whole-bridge only, by design (decided
+  2026-11-12).** Each `/ingest` POST carries one gateway, so a single dead or
+  rebooting AP is also a broken input path for the beacons only it hears.
+  Those beacons still decay to `not_home` and re-arrive when the AP returns.
+  We do not freeze per AP because the only per-AP liveness signal vRIoT
+  gives us is the `/heartbeat` Online/Offline list. Its ~75 s cadence is
+  fixed (the plugin does not let us change it), so we would learn about a
+  per-AP failure far more slowly than presence changes (with default
+  tunables a parked beacon crosses the presence floor roughly 10 to 15 s
+  after its AP goes dark, per the Departure edge section above, and never
+  later than `t_away_max_s`, 30 s by default). A per-AP freeze driven by
+  the heartbeat would therefore engage after the false departure it exists
+  to prevent. Revisit only if vRIoT
+  gains a faster per-gateway liveness signal.
+
+## Addendum 2026-11-12: startup catch-up
+
+**Problem.** A new pod publishes before it has ingested anything. It
+re-asserts every beacon's restored state on connect, HA birth and the
+telemetry pump. It also replaces the retained bridge telemetry with an
+empty `{"ingest_ok":true}` message, which HA shows as `unknown` for the
+last-ingest and last-heartbeat sensors until the 60 s telemetry throttle
+lets a real message through, about 65 s.
+
+**Rule.** Process startup reuses the restoration catch-up timer
+(`restore_catchup_s`; there is no separate setting). Until it expires, a
+pod publishes to MQTT only what it has ingested since startup:
+
+- **Beacons.** `Engine.BeginStartupCatchup` (main, right after
+  `NewEngine`) drops emits for beacons that haven't been sighted since
+  boot. A sighted beacon publishes as normal, so an arrival is still
+  immediate. `StartIngestClock` (just before the listener binds) arms
+  the hold. The window itself opens at the first `/ingest` POST
+  (`NoteIngest`), because the pod only gets traffic once it is Ready,
+  seconds after the bind. `Tick` closes the window `restore_catchup_s`
+  after that POST and publishes each held beacon's current view. That
+  view is the outage view if a persisted outage is in force.
+  **Cap:** the hold ends early as soon as the engine is in a whole-bridge
+  outage: at the stale threshold (`BRIIHASS_INGEST_STALE_AFTER`, default
+  30 s), whether or not a POST arrived first, or at once when booting
+  into a restored outage. HA then gets the operator-chosen
+  `outage_presence_state` on time, rather than the restored state or
+  nothing. With outage handling disabled, the hold ends
+  `StartupFirstIngestMax` (60 s) after arming.
+- **Bridge telemetry.** `Publisher.BeginStartupCatchup` holds the single
+  retained `briihass/bridge/telemetry` message during the window. The
+  window opens at this pod's first ingest timestamp, the same as the
+  engine's. It is released early when ingest goes stale (same threshold
+  as the engine's cap), or `StartupFirstIngestMax` after arming if no
+  ingest ever arrives. When booting into a restored outage, the engine
+  releases on its first Tick, but the watchdog starts healthy. So the
+  telemetry stays held until the stale threshold or the first ingest's
+  window ends. Only the Ingest OK attributes are affected. This way the
+  connect-time publish can't replace the previous pod's timestamps with
+  missing fields. It is released early if this pod already has both
+  timestamps, and otherwise at the window end with whatever it has. That
+  is usually `last_ingest` only, since vRIoT heartbeats arrive about
+  every 75 s. A timestamp field that appears for the first time
+  publishes immediately rather than waiting for the 60 s throttle.
+  `Watchdog.NoteIngest`/`NoteHeartbeat` report the first ingest and the
+  first heartbeat since boot at once. So the `last_heartbeat` field (an
+  attribute of the bridge's Ingest OK sensor since the ADR-0002
+  2026-11-12 logbook addendum) is absent only until this pod's first
+  heartbeat. The release rule lives
+  in one function (`bootTelemetryHeldLocked`). The telemetry hold uses
+  the `restore_catchup_s` value read at boot. The engine reads it live,
+  so an admin edit mid-window moves only the beacon close.
+- **Never held:** discovery configs (beyond following their beacon's
+  first state), bridge availability, the owner topic, and
+  `ingest`/`ingest_availability`. Ingest health starts healthy, so a
+  restart never reports stale.
+- **One-shot.** MQTT reconnects and HA births later in the same process
+  publish normally. `restore_catchup_s = 0` disables startup catch-up
+  (pre-2026-11-12 behaviour).

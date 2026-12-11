@@ -1,15 +1,9 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>briihass — devices</title>
-<link rel="stylesheet" href="/admin-static/style.css">
+{{ template "head" . }}
 </head>
 <body>
-<header>
-  <h1>briihass <span class="muted">devices</span></h1>
-  {{ template "nav" "devices" }}
-</header>
+{{ template "top" . }}
+<main>
+<div class="pagehead"><h1>Beacons</h1></div>
 
 {{ if .Notice }}<section class="notice"><p>{{ .Notice }}</p></section>{{ end }}
 {{ if .Error }}<section class="errors"><p>{{ .Error }}</p></section>{{ end }}
@@ -34,93 +28,121 @@
 </section>
 {{ end }}
 
-<section>
-  <form method="get" action="/admin/devices" class="window">
-    <label>Window
-      <input type="number" name="window_n" min="1" value="{{ .WindowN }}" style="width:5em">
-      <select name="window_unit">
-        <option value="m"{{ if eq .WindowUnit "m" }} selected{{ end }}>minutes</option>
-        <option value="h"{{ if eq .WindowUnit "h" }} selected{{ end }}>hours</option>
-        <option value="d"{{ if eq .WindowUnit "d" }} selected{{ end }}>days</option>
-      </select>
-    </label>
-    <button type="submit">apply</button>
-    <span class="muted small">retention {{ .RetentionDays }}d &middot; showing last {{ .WindowLabel }}</span>
-  </form>
-  <form method="post" action="/admin/devices/resync-ha" style="display:inline">
-    <button type="submit" title="Re-publish all HA discovery configs (use if a device was deleted in Home Assistant)">Resync HA</button>
-  </form>
-</section>
-
-<section>
-  <h2>Tracked ({{ len .Tracked }})</h2>
+<section class="card table-card">
+  <div class="sectionhead">
+    <h2>Tracked</h2>
+    <p>Published to Home Assistant as a device tracker with area, signal, battery and temperature sensors.</p>
+    <form method="post" action="/admin/devices/resync-ha" class="push">
+      <button type="submit" class="quiet small" title="Use this if a device was deleted in Home Assistant">Re-send discovery to Home Assistant</button>
+    </form>
+  </div>
   {{ if .Tracked }}
-  <table>
+  <div class="tablewrap">
+  <table class="stack">
     <thead>
-      <tr><th>name</th><th>kind / key</th><th>last AP</th><th class="num">RSSI</th><th class="num">last seen</th><th class="num">sightings</th><th>actions</th></tr>
+      <tr><th>Name</th><th>Identity</th><th>Now</th><th>Last heard by</th><th class="num">RSSI</th><th class="num">Last seen</th><th class="num">Sightings</th><th><span class="vh">Actions</span></th></tr>
     </thead>
     <tbody>
       {{ range .Tracked }}
       <tr>
-        <td>{{ .Name }}</td>
-        <td><span class="muted small">{{ .Kind }}</span> <code>{{ .Key }}</code></td>
-        <td><code>{{ .LastAPMac }}</code> {{ if .LastAPName }}<span class="muted small">({{ .LastAPName }})</span>{{ end }}</td>
-        <td class="num">{{ .LastRSSI }}</td>
-        <td class="num">{{ fmtAge .AgeSeconds }} ago</td>
-        <td class="num">{{ .SightingCnt }}</td>
-        <td>
-          <a href="{{ .PacketURL }}">packets</a>
-          <form method="post" action="/admin/devices/demote" style="display:inline">
-            <input type="hidden" name="slug" value="{{ .Slug }}">
-            <button type="submit" class="danger" onclick="return confirm('Demote {{ .Name }}? HA entity will be removed.')">demote</button>
-          </form>
+        <td><b>{{ .Name }}</b></td>
+        <td class="keycell"><span class="kind">{{ .KindLabel }}</span> <code>{{ .Key }}</code></td>
+        <td data-l="Now">{{ if .HAState }}<span class="state {{ .StateClass }}">{{ .HAState }}</span>{{ else }}<span class="muted">—</span>{{ end }}</td>
+        {{ if .NotHeard }}
+        <td colspan="4" class="muted" data-l="Last heard">Not heard in the last {{ $.WindowLabel }}</td>
+        {{ else }}
+        <td data-l="Last heard by">{{ if .LastAPName }}{{ .LastAPName }}{{ else }}<code>{{ .LastAPMac }}</code>{{ end }}</td>
+        <td class="num" data-l="RSSI">{{ dbm .LastRSSI 0 }}</td>
+        <td class="num" data-l="Last seen">{{ ago .AgeSeconds }} ago</td>
+        <td class="num" data-l="Sightings">{{ thousands .SightingCnt }}</td>
+        {{ end }}
+        <td class="actions">
+          <a href="{{ .PacketURL }}">Packets</a>
+          <details class="popover">
+            <summary class="btn danger small">Stop tracking</summary>
+            <div class="popover-panel">
+              <p><b>Stop tracking {{ .Name }}?</b> Its device and entities are removed from Home Assistant. History in Home Assistant is kept.</p>
+              <form method="post" action="/admin/devices/demote">
+                <input type="hidden" name="slug" value="{{ .Slug }}">
+                <input type="hidden" name="name" value="{{ .Name }}">
+                <button type="submit" class="danger small">Stop tracking {{ .Name }}</button>
+              </form>
+            </div>
+          </details>
         </td>
       </tr>
       {{ end }}
     </tbody>
   </table>
+  </div>
   {{ else }}
-  <p class="muted">No tracked beacons. Promote one from below to start publishing to HA.</p>
+  <p class="empty pad">No tracked beacons. Track one from the list below to start publishing it to Home Assistant.</p>
   {{ end }}
 </section>
 
-<section>
-  <h2>Observed only ({{ len .Observed }})</h2>
-  <p class="muted small">Beacons seen by APs but not on the allowlist. Promote to start publishing to HA.</p>
+<section class="card table-card">
+  <div class="sectionhead">
+    <h2>Heard nearby, not tracked</h2>
+    <p>Nothing here reaches Home Assistant until you track it.</p>
+  </div>
+  <form method="get" action="/admin/devices" class="toolbar">
+    <label for="window_n">Heard in the last</label>
+    <input type="number" id="window_n" name="window_n" min="1" value="{{ .WindowN }}" style="width: 4.5em">
+    <select name="window_unit" aria-label="Window unit">
+      <option value="m"{{ if eq .WindowUnit "m" }} selected{{ end }}>minutes</option>
+      <option value="h"{{ if eq .WindowUnit "h" }} selected{{ end }}>hours</option>
+      <option value="d"{{ if eq .WindowUnit "d" }} selected{{ end }}>days</option>
+    </select>
+    {{ if .Kind }}<input type="hidden" name="kind" value="{{ .Kind }}">{{ end }}
+    <input type="search" name="q" value="{{ .Query }}" placeholder="Search key or name" aria-label="Search key or name" class="grow">
+    <button type="submit" class="quiet small">Apply</button>
+  </form>
+  {{ if .KindChips }}
+  <nav class="chips" aria-label="Filter by kind">
+    {{ range .KindChips }}<a class="chip" href="{{ .Href }}"{{ if .Active }} aria-current="true"{{ end }}>{{ .Label }} {{ .Count }}</a>{{ end }}
+  </nav>
+  {{ end }}
   {{ if .Observed }}
-  <table>
+  <div class="tablewrap">
+  <table class="stack">
     <thead>
-      <tr><th>kind / key</th><th>last AP</th><th class="num">RSSI</th><th class="num">last seen</th><th class="num">sightings</th><th>promote</th></tr>
+      <tr><th>Identity</th><th>Last heard by</th><th class="num">RSSI</th><th class="num">Last seen</th><th class="num">Sightings</th><th><span class="vh">Actions</span></th></tr>
     </thead>
     <tbody>
       {{ range .Observed }}
       <tr>
-        <td><span class="muted small">{{ .Kind }}</span> <code>{{ .Key }}</code></td>
-        <td><code>{{ .LastAPMac }}</code> {{ if .LastAPName }}<span class="muted small">({{ .LastAPName }})</span>{{ end }}</td>
-        <td class="num">{{ .LastRSSI }}</td>
-        <td class="num">{{ fmtAge .AgeSeconds }} ago</td>
-        <td class="num">{{ .SightingCnt }}</td>
-        <td>
-          <form method="post" action="/admin/devices/promote">
-            <input type="hidden" name="slug" value="{{ .Slug }}">
-            <input type="text" name="name" placeholder="entity name" required>
-            <input type="text" name="notes" placeholder="notes (optional)">
-            <button type="submit">promote</button>
-          </form>
-          &middot;
-          <a href="{{ .PacketURL }}">packets</a>
+        <td class="keycell"><span class="kind">{{ .KindLabel }}</span> <code>{{ .Key }}</code></td>
+        <td data-l="Last heard by">{{ if .LastAPName }}{{ .LastAPName }}{{ else }}<code>{{ .LastAPMac }}</code>{{ end }}</td>
+        <td class="num" data-l="RSSI">{{ dbm .LastRSSI 0 }}</td>
+        <td class="num" data-l="Last seen">{{ ago .AgeSeconds }} ago</td>
+        <td class="num" data-l="Sightings">{{ thousands .SightingCnt }}</td>
+        <td class="actions">
+          <a href="{{ .PacketURL }}">Packets</a>
+          <details class="popover">
+            <summary class="btn small">Track</summary>
+            <div class="popover-panel">
+              <form method="post" action="/admin/devices/promote" class="fields">
+                <input type="hidden" name="slug" value="{{ .Slug }}">
+                <label>Name in Home Assistant <input type="text" name="name" required placeholder="guest_car"></label>
+                <label>Notes <input type="text" name="notes" placeholder="optional"></label>
+                <button type="submit" class="small">Track in Home Assistant</button>
+              </form>
+            </div>
+          </details>
         </td>
       </tr>
       {{ end }}
     </tbody>
   </table>
+  </div>
+  {{ else if .ObservedTotal }}
+  <p class="empty pad">Nothing matches the filter. <a href="/admin/devices?window_n={{ .WindowN }}&amp;window_unit={{ .WindowUnit }}">Clear the filter</a>.</p>
   {{ else }}
-  <p class="muted">No observed-only devices in the selected window.</p>
+  <p class="empty pad">No untracked beacons heard in the last {{ .WindowLabel }}.</p>
   {{ end }}
+  <p class="muted small pad foot-note">Adverts with no stable identity, such as most phones and earbuds, are counted in metrics and never listed. History is kept for {{ .RetentionDays }} days{{ if .WindowCapped }}, so the window is capped at {{ .WindowLabel }}{{ end }}.</p>
 </section>
-
-<footer>
-  <p class="muted small">briihass commit <code>{{ .Commit }}</code></p>
-</footer>
+</main>
+{{ template "foot" . }}
 </body>
 </html>

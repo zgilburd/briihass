@@ -26,11 +26,11 @@ At startup it prints the dev machine's LAN IPs:
 ```
 configure the vRIoT iBeacon plugin (or any client) to POST to one of:
   http://192.0.2.20:8080/ingest
-  http://172.17.0.1:8080/ingest
+  http://198.51.100.1:8080/ingest
 ```
 
-Pick the one on the same network as the vRIoT VM (the `10.x` one in this
-example; `172.17.x` is the docker0 bridge). The path is cosmetic — the
+Pick the one on the same network as the vRIoT VM (here `192.0.2.20`; the
+other might be a docker bridge or VPN interface). The path is cosmetic — the
 tool accepts any path. Using `/ingest` mirrors the bridge's eventual
 endpoint so the captured payload looks just like what production will
 receive.

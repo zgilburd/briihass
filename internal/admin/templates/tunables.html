@@ -1,16 +1,11 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>briihass — tunables</title>
-<link rel="stylesheet" href="/admin-static/style.css">
+{{ template "head" . }}
 </head>
 <body>
-<header>
-  <h1>briihass <span class="muted">tunables</span></h1>
-  {{ template "nav" "tunables" }}
-</header>
+{{ template "top" . }}
+<main>
+<div class="pagehead"><h1>Tuning</h1></div>
 
+{{ if .Notice }}<section class="notice" role="status"><p>{{ .Notice }}</p></section>{{ end }}
 {{ if .Errors }}
 <section class="errors">
   <h2>Validation errors</h2>
@@ -21,75 +16,176 @@
 
 <form method="post" action="/admin/tunables">
 
-<section>
-  <h2>Defaults</h2>
-  <p class="muted small">Every beacon uses these unless it has an override below.</p>
-  <table class="form">
-    <tr><th><label for="default_alpha">alpha</label></th>
-        <td><input type="number" id="default_alpha" name="default_alpha" step="0.01" value="{{ .Tunables.Defaults.Alpha }}"></td>
-        <td class="muted small">EWMA smoothing weight in (0,1].</td></tr>
-    <tr><th><label for="default_grace_period_s">grace_period_s</label></th>
-        <td><input type="number" id="default_grace_period_s" name="default_grace_period_s" value="{{ .Tunables.Defaults.GracePeriodS }}"></td>
-        <td class="muted small">Seconds after a sighting where the EWMA holds without decay.</td></tr>
-    <tr><th><label for="default_decay_rate_db_per_s">decay_rate_db_per_s</label></th>
-        <td><input type="number" id="default_decay_rate_db_per_s" name="default_decay_rate_db_per_s" step="0.1" value="{{ .Tunables.Defaults.DecayRateDbPerS }}"></td>
-        <td class="muted small">Linear decay after grace.</td></tr>
-    <tr><th><label for="default_presence_floor_dbm">presence_floor_dbm</label></th>
-        <td><input type="number" id="default_presence_floor_dbm" name="default_presence_floor_dbm" value="{{ .Tunables.Defaults.PresenceFloorDbm }}"></td>
-        <td class="muted small">In [-127, 0]. Below this, an AP loses presence.</td></tr>
-    <tr><th><label for="default_t_away_max_s">t_away_max_s</label></th>
-        <td><input type="number" id="default_t_away_max_s" name="default_t_away_max_s" value="{{ .Tunables.Defaults.TAwayMaxS }}"></td>
-        <td class="muted small">Hard upper bound on silence before forcing not_home (outside sticky).</td></tr>
-    <tr><th><label for="default_sticky_after_arrival_s">sticky_after_arrival_s</label></th>
-        <td><input type="number" id="default_sticky_after_arrival_s" name="default_sticky_after_arrival_s" value="{{ .Tunables.Defaults.StickyAfterArrivalS }}"></td>
-        <td class="muted small">Minimum guaranteed dwell after arrival. 0 disables.</td></tr>
-    <tr><th><label for="default_hysteresis_db">hysteresis_db</label></th>
-        <td><input type="number" id="default_hysteresis_db" name="default_hysteresis_db" step="0.1" value="{{ .Tunables.Defaults.HysteresisDb }}"></td>
-        <td class="muted small">Gap required to switch zones in steady state.</td></tr>
-    <tr><th><label for="default_confirm_count">confirm_count</label></th>
-        <td><input type="number" id="default_confirm_count" name="default_confirm_count" value="{{ .Tunables.Defaults.ConfirmCount }}"></td>
-        <td class="muted small">Consecutive sightings to confirm a zone switch.</td></tr>
-  </table>
+<div class="tune">
+  <section class="card">
+    <h2>How long a quiet beacon stays present</h2>
+    <p class="muted small">Every beacon uses these unless it has an override below.</p>
+    <div class="fields">
+      {{ range .QuietInputs }}{{ template "tunefield" . }}{{ end }}
+    </div>
+  </section>
+  <section class="card chart" aria-labelledby="chart-h">
+    <h2 id="chart-h">What these values do</h2>
+    {{ with .Chart }}
+    <svg id="decaychart" viewBox="0 0 360 210" role="img" aria-labelledby="readout">
+      <g class="yticks">
+        {{ range .YTicks }}<line class="gl" x1="44" x2="348" y1="{{ .Pos }}" y2="{{ .Pos }}"></line><text class="ax" x="38" y="{{ .Pos }}" dy="4" text-anchor="end">{{ .Label }}</text>{{ end }}
+      </g>
+      <g class="xticks">{{ range .XTicks }}<text class="ax" x="{{ .Pos }}" y="192" text-anchor="middle">{{ .Label }}</text>{{ end }}</g>
+      <text class="ax" x="348" y="206" text-anchor="end">seconds since the last sighting</text>
+      <text class="ax" x="44" y="10">dBm</text>
+      <g class="geom"{{ if not .Valid }} display="none"{{ end }}>
+        <polygon class="area" points="{{ .Area }}"></polygon>
+        <line class="floorline" x1="44" x2="348" y1="{{ .FloorY }}" y2="{{ .FloorY }}"></line>
+        <text class="lab w floorlab" x="348" y="{{ .FloorY }}" dy="14" text-anchor="end">floor {{ dbm .Floor 0 }}</text>
+        <line class="maxline" x1="{{ .MaxX }}" x2="{{ .MaxX }}" y1="14" y2="176"></line>
+        <text class="ax maxlab" x="{{ .MaxX }}" dx="-4" y="24" text-anchor="end">longest silence {{ .TAway }} s</text>
+        <polyline class="curve" points="{{ .Curve }}"></polyline>
+        <circle class="dot" r="4.5" cx="{{ .DotX }}" cy="{{ .DotY }}"></circle>
+        <text class="lab endlab" x="{{ .LabelX }}" y="{{ .LabelY }}">{{ .EndLabel }}</text>
+      </g>
+    </svg>
+    <p class="readout" id="readout">{{ .Readout }}</p>
+    <p class="muted small chart-ex"><label for="chart_example">Example signal at last sighting</label>
+      <input type="number" id="chart_example" value="{{ .ExampleDbm }}" min="-100" max="-40" form="chart-noop"> dBm</p>
+    {{ end }}
+  </section>
+</div>
+
+<section class="card">
+  <h2>Arrivals and area changes</h2>
+  <div class="fields">
+    {{ range .ArrivalInputs }}{{ template "tunefield" . }}{{ end }}
+  </div>
 </section>
 
-<section>
+<section class="card outage" id="outage">
+  <h2>When ingest goes quiet</h2>
+  <p class="lede">Applies to every beacon; there is no per-beacon override. It takes effect when the whole <code>/ingest</code> path has been silent past the stale threshold and the bridge Ingest OK sensor turns off, and lasts through the catch-up window after it recovers. Shorter gaps only pause departures.</p>
+  {{ $cur := .Tunables.Defaults.OutagePresenceState.Effective }}
+  <div class="fields">
+    <div class="field">
+      <label for="outage_presence_state">Outage state <code class="key">outage_presence_state</code></label>
+      <span class="ctl"><select id="outage_presence_state" name="outage_presence_state">
+        {{ range .OutageModes }}<option value="{{ .Value }}"{{ if eq .Value $cur }} selected{{ end }}>{{ .Label }}</option>{{ end }}
+      </select></span>
+      <p class="help">What every tracker reports to Home Assistant while ingest is silent.</p>
+    </div>
+  </div>
+  <div class="tablewrap">
+  <table class="modes">
+    <thead><tr><th>Outage state</th><th>Tracker shows</th><th>Devices</th><th>When ingest recovers</th></tr></thead>
+    <tbody>
+      {{ range .OutageModes }}<tr data-mode="{{ .Value }}"><td>{{ .Name }}</td><td>{{ .Tracker }}</td><td>{{ .Devices }}</td><td>{{ .Recovery }}</td></tr>
+      {{ end }}
+    </tbody>
+  </table>
+  </div>
+  <div class="warning small outage-automation-warning"{{ if not (or (eq $cur "unknown") (eq $cur "unavailable")) }} hidden{{ end }} role="note">
+    <p><b>Check your automations before saving.</b> Automations that trigger on <code>home</code> must explicitly handle <code>&lt;state&gt; → home</code> transitions, or they will fire when ingest recovers. For example:</p>
+    <pre class="snippet">trigger:
+  - platform: state
+    entity_id: device_tracker.example_car
+    to: home
+    not_from: [unavailable, unknown]</pre>
+  </div>
+  <div class="fields">
+    <div class="field">
+      <label for="restore_catchup_s">Catch-up window <code class="key">restore_catchup_s</code></label>
+      <span class="ctl"><input type="number" id="restore_catchup_s" name="restore_catchup_s" min="0" max="600" value="{{ .Tunables.Defaults.RestoreCatchupS }}"> s</span>
+      <p class="help">After ingest recovers, a beacon heard within this window publishes its real state at once. Every other beacon keeps the outage state until the window closes, then goes to <code>not_home</code>. Each AP posts separately, so set this longer than your slowest AP's POST interval; otherwise a car beside that AP goes <code>not_home</code> and then back to <code>home</code> when its POST arrives. 0 sends unheard beacons to <code>not_home</code> at once.</p>
+    </div>
+  </div>
+</section>
+
+{{ if .Overrides }}
+<section class="card overrides">
   <h2>Per-beacon overrides</h2>
-  <p class="muted small">Leave a field empty to inherit the default. Saving a value here pins it for that beacon.</p>
-  {{ range $name := .BeaconNames }}
-  {{ $ov := index $.Tunables.Beacons $name }}
-  <details>
-    <summary>{{ $name }}</summary>
-    <table class="form">
-      <tr><th><label for="beacon_{{ $name }}_alpha">alpha</label></th>
-          <td><input type="number" id="beacon_{{ $name }}_alpha" name="beacon_{{ $name }}_alpha" step="0.01" value="{{ derefFloat $ov.Alpha }}"></td></tr>
-      <tr><th><label for="beacon_{{ $name }}_grace_period_s">grace_period_s</label></th>
-          <td><input type="number" id="beacon_{{ $name }}_grace_period_s" name="beacon_{{ $name }}_grace_period_s" value="{{ derefInt $ov.GracePeriodS }}"></td></tr>
-      <tr><th><label for="beacon_{{ $name }}_decay_rate_db_per_s">decay_rate_db_per_s</label></th>
-          <td><input type="number" id="beacon_{{ $name }}_decay_rate_db_per_s" name="beacon_{{ $name }}_decay_rate_db_per_s" step="0.1" value="{{ derefFloat $ov.DecayRateDbPerS }}"></td></tr>
-      <tr><th><label for="beacon_{{ $name }}_presence_floor_dbm">presence_floor_dbm</label></th>
-          <td><input type="number" id="beacon_{{ $name }}_presence_floor_dbm" name="beacon_{{ $name }}_presence_floor_dbm" value="{{ derefInt $ov.PresenceFloorDbm }}"></td></tr>
-      <tr><th><label for="beacon_{{ $name }}_t_away_max_s">t_away_max_s</label></th>
-          <td><input type="number" id="beacon_{{ $name }}_t_away_max_s" name="beacon_{{ $name }}_t_away_max_s" value="{{ derefInt $ov.TAwayMaxS }}"></td></tr>
-      <tr><th><label for="beacon_{{ $name }}_sticky_after_arrival_s">sticky_after_arrival_s</label></th>
-          <td><input type="number" id="beacon_{{ $name }}_sticky_after_arrival_s" name="beacon_{{ $name }}_sticky_after_arrival_s" value="{{ derefInt $ov.StickyAfterArrivalS }}"></td></tr>
-      <tr><th><label for="beacon_{{ $name }}_hysteresis_db">hysteresis_db</label></th>
-          <td><input type="number" id="beacon_{{ $name }}_hysteresis_db" name="beacon_{{ $name }}_hysteresis_db" step="0.1" value="{{ derefFloat $ov.HysteresisDb }}"></td></tr>
-      <tr><th><label for="beacon_{{ $name }}_confirm_count">confirm_count</label></th>
-          <td><input type="number" id="beacon_{{ $name }}_confirm_count" name="beacon_{{ $name }}_confirm_count" value="{{ derefInt $ov.ConfirmCount }}"></td></tr>
-    </table>
+  <p class="muted small">An empty field uses the default, shown in grey. The outage settings above are global.</p>
+  {{ range .Overrides }}
+  <details class="override">
+    <summary><b>{{ .Name }}</b> <span class="muted">{{ .Summary }}</span></summary>
+    <div class="ovgrid">
+      {{ range .Inputs }}
+      <label{{ if .Set }} class="set"{{ end }} for="{{ .ID }}">{{ .Short }}{{ if .Unit }}, {{ .Unit }}{{ end }}
+        <input type="number" id="{{ .ID }}" name="{{ .Name }}"{{ if .Step }} step="{{ .Step }}"{{ end }}{{ if .Min }} min="{{ .Min }}"{{ end }}{{ if .Max }} max="{{ .Max }}"{{ end }} value="{{ .Value }}" placeholder="{{ .Placeholder }}"></label>
+      {{ end }}
+    </div>
   </details>
   {{ end }}
 </section>
+{{ end }}
 
-<section>
-  <button type="submit">Save</button>
-  <p class="muted small">Save updates the tunables rows in Postgres and hot-reloads the presence engine. No restart.</p>
-</section>
+<div class="savebar">
+  <button type="submit">Save tuning</button>
+  <span class="muted">Applies at once to the running bridge. No restart.</span>
+</div>
 
 </form>
-
-<footer>
-  <p class="muted small">briihass commit <code>{{ .Commit }}</code></p>
-</footer>
+<script>
+/* Live decay chart: same math as newDecayChart / chartXAxis / chartY in
+   tuning.go (keep them in step). Optional; without JS the chart shows
+   the saved values. */
+(function () {
+  var svg = document.getElementById('decaychart'); if (!svg) return;
+  var STEPS = [10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 21600, 43200, 86400];
+  function v(id) { var e = document.getElementById(id); return e && e.value !== '' ? parseFloat(e.value) : NaN; }
+  function m(n) { return n < 0 ? '\u2212' + (-n) : String(n); }
+  function r1(n) { return Math.round(n * 10) / 10; }
+  function Y(d) { d = Math.max(-100, Math.min(-40, d)); return r1(14 + (-40 - d) / 60 * 162); }
+  function q(s) { return svg.querySelector(s); }
+  function draw() {
+    var grace = v('default_grace_period_s'), decay = v('default_decay_rate_db_per_s'), floor = v('default_presence_floor_dbm'),
+        tmax = v('default_t_away_max_s'), ex = v('chart_example'), out = document.getElementById('readout'), geom = q('.geom');
+    if (![grace, decay, floor, tmax, ex].every(isFinite) || decay < 0 || tmax < 1) return;
+    if (ex < floor) {
+      geom.setAttribute('display', 'none'); /* SVG ignores [hidden] */
+      out.textContent = 'A beacon heard at ' + m(ex) + ' dBm is below the ' + m(floor) + ' dBm floor, so it never counts as present.';
+      return;
+    }
+    geom.removeAttribute('display');
+    var tDrop = decay > 0 ? grace + (ex - floor) / decay : Infinity, tEnd = Math.min(tDrop, tmax),
+        yEnd = tDrop <= tmax ? floor : ex - decay * Math.max(0, tmax - grace),
+        span = Math.max(40, Math.max(tmax, tEnd) + 5), step = STEPS[STEPS.length - 1];
+    var found = false;
+    for (var i = 0; i < STEPS.length; i++) { if (Math.ceil(span / STEPS[i]) <= 6) { step = STEPS[i]; found = true; break; } }
+    if (!found) step = Math.ceil(span / 6 / 86400) * 86400;
+    var xMax = Math.ceil(span / step) * step;
+    function X(t) { return r1(44 + t / xMax * 304); }
+    var g2 = Math.min(grace, tEnd), pts = [[0, ex], [g2, ex], [tEnd, yEnd]];
+    q('.curve').setAttribute('points', pts.map(function (p) { return X(p[0]) + ',' + Y(p[1]); }).join(' '));
+    q('.area').setAttribute('points', pts.concat([[tEnd, floor], [0, floor]]).map(function (p) { return X(p[0]) + ',' + Y(Math.max(p[1], floor)); }).join(' '));
+    var fl = q('.floorline'); fl.setAttribute('y1', Y(floor)); fl.setAttribute('y2', Y(floor));
+    var flab = q('.floorlab'); flab.setAttribute('y', Y(floor)); flab.textContent = 'floor ' + m(floor);
+    var ml = q('.maxline'); ml.setAttribute('x1', X(tmax)); ml.setAttribute('x2', X(tmax));
+    var mlab = q('.maxlab'); mlab.setAttribute('x', X(tmax)); mlab.textContent = 'longest silence ' + tmax + ' s';
+    var dot = q('.dot'); dot.setAttribute('cx', X(tEnd)); dot.setAttribute('cy', Y(yEnd));
+    var el = q('.endlab'); el.setAttribute('x', Math.min(X(tEnd) + 8, 308)); el.setAttribute('y', Y(yEnd) - 9); el.textContent = r1(tEnd) + ' s';
+    var xt = q('.xticks'); xt.textContent = '';
+    for (var t = 0; t <= xMax; t += step) {
+      var tx = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      tx.setAttribute('class', 'ax'); tx.setAttribute('x', X(t)); tx.setAttribute('y', 192); tx.setAttribute('text-anchor', 'middle'); tx.textContent = t;
+      xt.appendChild(tx);
+    }
+    out.textContent = decay <= 0
+      ? 'With no decay the signal never falls, so a beacon last heard at ' + m(ex) + ' dBm stays present at that AP until the longest-silence limit ends it at ' + tmax + ' s.'
+      : tDrop <= tmax
+      ? 'A beacon last heard at ' + m(ex) + ' dBm stops counting as present at that AP after ' + r1(tEnd) + ' s of silence: ' + grace + ' s of grace, then ' + r1(tDrop - grace) + ' s of decay to the floor.'
+      : 'A beacon last heard at ' + m(ex) + ' dBm would take ' + r1(tDrop) + ' s to decay to the floor, so the longest-silence limit ends it first at ' + tmax + ' s.';
+  }
+  ['default_grace_period_s', 'default_decay_rate_db_per_s', 'default_presence_floor_dbm', 'default_t_away_max_s', 'chart_example']
+    .forEach(function (id) { var e = document.getElementById(id); if (e) e.addEventListener('input', draw); });
+})();
+</script>
+</main>
+{{ template "foot" . }}
 </body>
 </html>
+
+{{ define "tunefield" -}}
+<div class="field">
+  <label for="{{ .ID }}">{{ .Label }} <code class="key">{{ .Key }}</code></label>
+  <span class="ctl"><input type="number" id="{{ .ID }}" name="{{ .Name }}"{{ if .Step }} step="{{ .Step }}"{{ end }}{{ if .Min }} min="{{ .Min }}"{{ end }}{{ if .Max }} max="{{ .Max }}"{{ end }} value="{{ .Value }}">{{ if .Unit }} {{ .Unit }}{{ end }}</span>
+  <p class="help">{{ .Help }}</p>
+</div>
+{{- end }}

@@ -7,7 +7,7 @@
 //
 //   - briihass_arrival_latency_seconds (histogram): time from a sighting's
 //     observation timestamp to the moment its arrival-edge MQTT publish
-//     succeeds. p99 target: < 200ms. This is the arrival SLO metric.
+//     succeeds. p99 target: < 200ms. This is the garage-door SLO metric.
 //   - briihass_per_ap_effective_rssi{beacon, ap} (gauge): the post-decay
 //     RSSI used for closest-AP ranking. Useful for tuning.
 //   - briihass_beacon_in_sticky_window{beacon} (gauge 0/1): so the

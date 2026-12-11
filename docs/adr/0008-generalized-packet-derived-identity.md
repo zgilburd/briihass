@@ -2,7 +2,6 @@
 
 - **Status:** Accepted (implemented across phases 004a–004c, 2026-05-27)
 - **Date:** 2026-05-26
-- **Deciders:** Zack
 - **Supersedes (in part):** the iBeacon-only identity assumptions in
   [ADR-0001](0001-http-post-ingest.md), [ADR-0002](0002-mqtt-discovery-as-ha-contract.md),
   [ADR-0006](0006-presence-model-closest-ap-wins.md)

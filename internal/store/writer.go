@@ -169,8 +169,9 @@ func (w *ObservationsWriter) Run(ctx context.Context) {
 // onBatchDropped hook so /metrics + admin can alert.
 //
 // The drop-batch log carries a sampled set of beacon IDs (first three
-// distinct slugs in the batch) so an oncall can correlate "this beacon
-// stopped arriving at 14:32" with a Postgres outage dropping its arrival edge.
+// distinct slugs in the batch) so an oncall can correlate "the
+// garage-door tag stopped arriving at 14:32" with a Postgres outage
+// dropping its arrival edge.
 func (w *ObservationsWriter) flushBatch(batch *[]Observation) {
 	if len(*batch) == 0 {
 		return

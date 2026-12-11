@@ -10,7 +10,7 @@ committed repo stays generic and publishable. Nothing here is committed.
 ## Deployment
 
 - Image registry / repo: `<registry-host>/<owner>/briihass`
-- Deploy mechanism: `<e.g. GitOps via your infra repo + ArgoCD / Helm / plain
+- Deploy mechanism: `<e.g. GitOps via your infra repo + a GitOps controller / Helm / plain
   kubectl / docker compose>`
 - Image tags: pin to immutable SHAs (not `:latest`).
 - Rollout strategy notes: `<e.g. RollingUpdate maxUnavailable:0 / maxSurge:1 +

@@ -2,7 +2,6 @@
 
 - **Status:** Accepted
 - **Date:** 2026-05-18 (revised after live capture)
-- **Deciders:** Zack
 
 ## Context
 

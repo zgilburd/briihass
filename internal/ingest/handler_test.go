@@ -214,7 +214,7 @@ func TestIngest_SourceIPAllowlist(t *testing.T) {
 		want   int
 	}{
 		{"allowed", "192.0.2.30:51740", http.StatusOK},
-		{"denied", "10.0.0.1:51740", http.StatusForbidden},
+		{"denied", "198.51.100.1:51740", http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/ingest", bytes.NewReader(body))
@@ -647,5 +647,90 @@ func TestIngest_NoRawPostWhenCaptureOff(t *testing.T) {
 	postJSON(t, s, "/ingest", payload, "secret-key", true)
 	if called {
 		t.Error("RecordRawPost called despite CaptureFullPosts=false")
+	}
+}
+
+// TestIngest_OnIngestFiresPerPOSTBeforeSubmit pins the freshness hook
+// (stalled-ingest detection): one call per well-formed /ingest POST, even with no
+// tracked beacon, and before that POST's sightings reach the engine
+// (so a frozen engine shifts its clocks first). Bad requests and
+// /heartbeat do not count.
+func TestIngest_OnIngestFiresPerPOSTBeforeSubmit(t *testing.T) {
+	var calls, submitsAtFirstCall int
+	var sub *captureSubmit
+	s, sub, _ := newTestServer(t, func(o *Options) {
+		o.OnIngest = func() {
+			if calls == 0 {
+				submitsAtFirstCall = len(sub.snapshot())
+			}
+			calls++
+		}
+	})
+
+	tracked := ingestPayload{
+		GatewayEUID: "aa:bb:cc:00:00:01",
+		Events:      []ingestEvent{{Data: realIBeaconHex, RSSI: -75, Timestamp: 1779085843216}},
+	}
+	untrackedOnly := ingestPayload{
+		GatewayEUID: "aa:bb:cc:00:00:01",
+		Events:      []ingestEvent{{Data: nonIBeaconHex, RSSI: -50, Timestamp: 1779085843300}},
+	}
+	if rr := postJSON(t, s, "/ingest", tracked, "secret-key", true); rr.Code != http.StatusOK {
+		t.Fatalf("status = %d", rr.Code)
+	}
+	if rr := postJSON(t, s, "/ingest", untrackedOnly, "secret-key", true); rr.Code != http.StatusOK {
+		t.Fatalf("status = %d", rr.Code)
+	}
+	if calls != 2 {
+		t.Fatalf("OnIngest calls = %d, want 2 (one per POST, tracked or not)", calls)
+	}
+	if submitsAtFirstCall != 0 {
+		t.Errorf("OnIngest ran after %d submits; must run before the POST's sightings", submitsAtFirstCall)
+	}
+
+	body := gzipBody(t, []byte("not json"))
+	req := httptest.NewRequest(http.MethodPost, "/ingest", bytes.NewReader(body))
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("Api-Key", "secret-key")
+	s.Routes().ServeHTTP(httptest.NewRecorder(), req)
+	if calls != 2 {
+		t.Errorf("malformed POST counted as ingest (calls = %d)", calls)
+	}
+}
+
+// TestIngest_OnIngestDoneFiresAfterSubmits pins the catch-up arming hook:
+// once per well-formed POST, after that POST's last PresenceSubmit, and
+// never for a malformed POST (which never fired OnIngest).
+func TestIngest_OnIngestDoneFiresAfterSubmits(t *testing.T) {
+	var ingests, dones, submitsAtDone int
+	var sub *captureSubmit
+	s, sub, _ := newTestServer(t, func(o *Options) {
+		o.OnIngest = func() { ingests++ }
+		o.OnIngestDone = func() {
+			dones++
+			submitsAtDone = len(sub.snapshot())
+		}
+	})
+	tracked := ingestPayload{
+		GatewayEUID: "aa:bb:cc:00:00:01",
+		Events:      []ingestEvent{{Data: realIBeaconHex, RSSI: -75, Timestamp: 1779085843216}},
+	}
+	if rr := postJSON(t, s, "/ingest", tracked, "secret-key", true); rr.Code != http.StatusOK {
+		t.Fatalf("status = %d", rr.Code)
+	}
+	if dones != 1 || ingests != 1 {
+		t.Fatalf("OnIngest/OnIngestDone = %d/%d, want 1/1", ingests, dones)
+	}
+	if submitsAtDone != 1 {
+		t.Errorf("OnIngestDone saw %d submits, want 1 (must run after the POST's sightings)", submitsAtDone)
+	}
+
+	body := gzipBody(t, []byte("not json"))
+	req := httptest.NewRequest(http.MethodPost, "/ingest", bytes.NewReader(body))
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("Api-Key", "secret-key")
+	s.Routes().ServeHTTP(httptest.NewRecorder(), req)
+	if dones != 1 {
+		t.Errorf("malformed POST fired OnIngestDone (dones = %d)", dones)
 	}
 }

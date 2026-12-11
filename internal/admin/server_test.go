@@ -248,12 +248,12 @@ func TestAdmin_StatusPageRendersBeaconRows(t *testing.T) {
 	}
 	body := rr.Body.String()
 	for _, want := range []string{
-		"tag_one",  // in-zone beacon name
-		"tag_away", // not_home beacon name
-		"zone_a",   // resolved zone label
-		"AP-A",     // AP name from the snapshot
-		"-67.5",    // EWMA value — proves the EWMA column rendered
-		"sticky",   // sticky-state indicator
+		"tag_one",       // in-zone beacon name
+		"tag_away",      // not_home beacon name
+		"zone_a",        // resolved zone label
+		"AP-A",          // AP name from the snapshot
+		"−67.5",         // EWMA value — proves the EWMA column rendered
+		"Held home for", // sticky-arrival countdown
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("status body missing %q", want)
@@ -272,7 +272,7 @@ func TestAdmin_StatusPageRenders(t *testing.T) {
 		t.Fatalf("status = %d", rr.Code)
 	}
 	body := rr.Body.String()
-	for _, want := range []string{"tag_one", "zone_a", "AP-A", "sticky", "briihass"} {
+	for _, want := range []string{"tag_one", "zone_a", "AP-A", "Held home for", "briihass"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("status body missing %q", want)
 		}
@@ -296,7 +296,7 @@ func TestAdmin_NavConsistentAcrossPages(t *testing.T) {
 
 	cases := []struct {
 		path   string
-		active string // href expected to carry class="active"
+		active string // href expected to carry aria-current="page"
 	}{
 		{"/admin/status", "/admin/status"},
 		{"/admin/tunables", "/admin/tunables"},
@@ -317,10 +317,13 @@ func TestAdmin_NavConsistentAcrossPages(t *testing.T) {
 					t.Errorf("nav missing link %q", want)
 				}
 			}
-			if n := strings.Count(body, `class="active"`); n != 1 {
+			if n := strings.Count(body, `aria-current="page"`); n != 1 {
 				t.Errorf("active link count = %d, want exactly 1", n)
 			}
-			wantActive := `<a href="` + tc.active + `" class="active">`
+			if !strings.Contains(body, `<meta name="viewport"`) {
+				t.Error("missing viewport meta tag")
+			}
+			wantActive := `<a href="` + tc.active + `" aria-current="page">`
 			if !strings.Contains(body, wantActive) {
 				t.Errorf("expected active marker on %q", tc.active)
 			}
@@ -345,7 +348,7 @@ func TestAdmin_TunablesGetPreFilled(t *testing.T) {
 		`value="0.4"`,
 		`name="default_sticky_after_arrival_s"`,
 		`value="120"`,
-		`<summary>tag_one</summary>`,
+		`<summary><b>tag_one</b>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("tunables form missing %q", want)

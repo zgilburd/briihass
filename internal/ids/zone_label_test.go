@@ -10,7 +10,7 @@ func TestNewZoneLabel_Valid(t *testing.T) {
 	cases := []string{
 		"a",
 		"zone_a",
-		"entry",
+		"garage",
 		"zone_1",
 		"z",
 		"abcdefghijklmnop_0123456789",
@@ -40,7 +40,7 @@ func TestNewZoneLabel_Invalid(t *testing.T) {
 		"zone a",                // space
 		"1zone",                 // leading digit
 		"_zone",                 // leading underscore
-		"entry!",                // punctuation
+		"garage!",               // punctuation
 		"zone-a",                // dash
 		strings.Repeat("a", 65), // too long
 	}

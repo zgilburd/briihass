@@ -3,12 +3,81 @@ package store
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"briihass/internal/config"
 )
+
+// levelRecorder is a minimal slog.Handler that records the level of every
+// emitted record, so a test can assert the Warn->Error escalation in
+// onRollupFailedHook without a live database.
+type levelRecorder struct {
+	mu     sync.Mutex
+	levels []slog.Level
+}
+
+func (r *levelRecorder) Enabled(context.Context, slog.Level) bool { return true }
+func (r *levelRecorder) Handle(_ context.Context, rec slog.Record) error {
+	r.mu.Lock()
+	r.levels = append(r.levels, rec.Level)
+	r.mu.Unlock()
+	return nil
+}
+func (r *levelRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *levelRecorder) WithGroup(string) slog.Handler      { return r }
+func (r *levelRecorder) last(t *testing.T) slog.Level {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.levels) == 0 {
+		t.Fatalf("no log records recorded")
+	}
+	return r.levels[len(r.levels)-1]
+}
+
+// TestRollupFailureEscalation is a pure-Go unit test (no DB) for the
+// consecutive-failure escalation in onRollupFailedHook and the reset in
+// rollupSucceeded: failures below rollupFailEscalateAt log Warn, the
+// threshold-th consecutive failure logs Error, and a success resets the
+// counter so the next failure is Warn again. Also pins that the metric
+// hook fires once per failure.
+func TestRollupFailureEscalation(t *testing.T) {
+	var rec levelRecorder
+	s := &Postgres{log: slog.New(&rec)}
+	var hookHits atomic.Int64
+	s.SetOnRollupFailed(func() { hookHits.Add(1) })
+
+	// The first rollupFailEscalateAt-1 consecutive failures stay Warn.
+	for i := 1; i < rollupFailEscalateAt; i++ {
+		s.onRollupFailedHook(1, errors.New("boom"))
+		if got := rec.last(t); got != slog.LevelWarn {
+			t.Fatalf("failure %d: level=%v, want Warn", i, got)
+		}
+	}
+	// The rollupFailEscalateAt-th consecutive failure escalates to Error.
+	s.onRollupFailedHook(1, errors.New("boom"))
+	if got := rec.last(t); got != slog.LevelError {
+		t.Fatalf("failure %d: level=%v, want Error", rollupFailEscalateAt, got)
+	}
+	if hookHits.Load() != int64(rollupFailEscalateAt) {
+		t.Errorf("metric hook hits = %d, want %d", hookHits.Load(), rollupFailEscalateAt)
+	}
+	// A success resets the counter, so the next failure is Warn again
+	// rather than immediately re-escalating to Error.
+	s.rollupSucceeded()
+	if got := s.rollupFailures.Load(); got != 0 {
+		t.Errorf("rollupFailures after success = %d, want 0", got)
+	}
+	s.onRollupFailedHook(1, errors.New("boom"))
+	if got := rec.last(t); got != slog.LevelWarn {
+		t.Fatalf("first failure after reset: level=%v, want Warn", got)
+	}
+}
 
 // testPostgres connects to TEST_POSTGRES_DSN (or skips), wipes the
 // tunables tables, and returns a fresh Store. Each test gets a clean
@@ -34,7 +103,7 @@ func testPostgres(t *testing.T) *Postgres {
 		t.Fatalf("NewPostgres: %v", err)
 	}
 	if _, err := s.pool.Exec(ctx, `
-		DROP TABLE IF EXISTS observations, raw_posts, beacons, zones, settings,
+		DROP TABLE IF EXISTS observations, observed_aps, raw_posts, beacons, zones, settings,
 		                     presence_state, tunables_overrides, tunables_defaults CASCADE`); err != nil {
 		s.Close()
 		t.Fatalf("drop tables: %v", err)
@@ -55,6 +124,7 @@ func sampleTunables() *config.Tunables {
 			Alpha: 0.4, GracePeriodS: 5, DecayRateDbPerS: 2,
 			PresenceFloorDbm: -95, TAwayMaxS: 30, StickyAfterArrivalS: 120,
 			HysteresisDb: 4, ConfirmCount: 2,
+			OutagePresenceState: config.OutageUnknown, RestoreCatchupS: 7,
 		},
 		Beacons: map[string]config.Overrides{
 			"example_tag_1": {},
@@ -197,5 +267,63 @@ func TestSaveAll_RejectsNil(t *testing.T) {
 	s := testPostgres(t)
 	if err := s.SaveAll(context.Background(), nil); err == nil {
 		t.Fatalf("SaveAll(nil): expected error, got nil")
+	}
+}
+
+// An unset (empty) outage mode is persisted as the default "away", and a
+// row written before the outage columns existed migrates to the
+// documented defaults (away, 5 s) via the ALTER ... DEFAULT clauses.
+func TestOutageTunables_DefaultsAndMigration(t *testing.T) {
+	s := testPostgres(t)
+	ctx := context.Background()
+	tun := sampleTunables()
+	tun.Defaults.OutagePresenceState = ""
+	if err := s.SaveAll(ctx, tun); err != nil {
+		t.Fatalf("SaveAll: %v", err)
+	}
+	got, err := s.LoadAll(ctx)
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	if got.Defaults.OutagePresenceState != config.OutageAway {
+		t.Errorf("empty mode persisted as %q, want away", got.Defaults.OutagePresenceState)
+	}
+
+	// Simulate a pre-migration database: drop the columns, re-apply.
+	if _, err := s.pool.Exec(ctx, `ALTER TABLE tunables_defaults
+		DROP COLUMN outage_presence_state, DROP COLUMN restore_catchup_s`); err != nil {
+		t.Fatalf("drop columns: %v", err)
+	}
+	if err := s.applySchema(ctx); err != nil {
+		t.Fatalf("re-apply schema: %v", err)
+	}
+	got, err = s.LoadAll(ctx)
+	if err != nil {
+		t.Fatalf("LoadAll after migration: %v", err)
+	}
+	if got.Defaults.OutagePresenceState != config.OutageAway || got.Defaults.RestoreCatchupS != config.DefaultRestoreCatchupS {
+		t.Errorf("migrated defaults = (%q, %d), want (away, %d)",
+			got.Defaults.OutagePresenceState, got.Defaults.RestoreCatchupS, config.DefaultRestoreCatchupS)
+	}
+}
+
+// The CHECK constraints reject a bad mode / catch-up even if a caller
+// bypasses Validate (direct SQL).
+func TestOutageTunables_CheckConstraints(t *testing.T) {
+	s := testPostgres(t)
+	ctx := context.Background()
+	if err := s.SaveAll(ctx, sampleTunables()); err != nil {
+		t.Fatalf("SaveAll: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE tunables_defaults SET outage_presence_state = 'gone'`); err == nil {
+		t.Error("bad outage_presence_state accepted")
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE tunables_defaults SET restore_catchup_s = -1`); err == nil {
+		t.Error("negative restore_catchup_s accepted")
+	}
+	bad := sampleTunables()
+	bad.Defaults.OutagePresenceState = "gone"
+	if err := s.SaveAll(ctx, bad); err == nil {
+		t.Error("SaveAll accepted an invalid mode")
 	}
 }

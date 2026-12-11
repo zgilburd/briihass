@@ -126,33 +126,42 @@ so guest-phone beacons don't pollute HA's entity list.
    standard automation qualifiers. See
    [ADR-0006](docs/adr/0006-presence-model-closest-ap-wins.md).
 6. **Zone resolve.** The Postgres `zones` table maps AP MAC →
-   human-readable zone label (`zone_a`, `zone_b`, …). The closest AP's
-   label becomes the published state.
+   human-readable area label (`zone_a`, `zone_b`, …). The closest AP's
+   label drives the published state: any tracked-AP presence ⇒ the
+   tracker is `home`, and the label itself rides the area sensor.
 7. **Publish (device-based discovery).** A retained
    `homeassistant/device/briihass_<id>/config` declares the device +
-   components on first sight. Each transition publishes the **bare** zone
-   string (or `not_home`) to `briihass/<id>/state` (the device_tracker —
-   HA ignores `value_template` there) and a JSON document to
-   `briihass/<id>/telemetry` (`{state, rssi, voltage, temperature,
-   ap_mac, ap_name, last_seen, …}`) that the RSSI/voltage/temperature
+   components on first sight. Each transition publishes the **bare**
+   string `home` or `not_home` to `briihass/<id>/state` (the
+   device_tracker — HA ignores `value_template` there, and only treats
+   exactly `home` as home) and a JSON document to
+   `briihass/<id>/telemetry` (`{area, rssi, voltage, temperature,
+   ap_mac, ap_name, last_seen, …}`) that the area/RSSI/voltage/temperature
    sensors read and that backs the tracker's attributes. A ~20 s pump
    refreshes telemetry continuously. See
-   [ADR-0002](docs/adr/0002-mqtt-discovery-as-ha-contract.md) Phase 4 addendum.
+   [ADR-0002](docs/adr/0002-mqtt-discovery-as-ha-contract.md) Phase 4 and
+   Phase 5 addenda.
 8. **Heartbeat passthrough.** `/heartbeat` POSTs (the `{vendor, Online,
-   Offline}` payload) update an internal gauge and publish a single
-   non-retained `briihass/health` message every 30 s with the gateway
-   online/offline list. The bridge does **not** republish per-gateway
-   heartbeats to HA — too noisy.
+   Offline}` payload) feed the ingest watchdog and the
+   `briihass_last_heartbeat_timestamp_seconds` metric, and the gateway
+   online/offline list is shown on the admin page. The only heartbeat data
+   that reaches HA is the `last_heartbeat` attribute on the bridge's
+   "Ingest OK" sensor; the bridge does **not** republish per-gateway
+   heartbeats to HA (too noisy).
 
 ## MQTT topic schema
 
 | Topic | Retained | Payload |
 |---|---|---|
-| `homeassistant/device/briihass_<id>/config` | yes | Device-based HA Discovery JSON (`dev`+`o`+`cmps`: device_tracker + RSSI/voltage/temperature sensors) |
-| `briihass/<id>/state` | yes | **bare** zone label (e.g. `zone_a`) or `not_home` — the device_tracker state |
-| `briihass/<id>/telemetry` | yes | JSON: `{state, rssi, voltage, temperature, ap_mac, ap_name, last_seen, …}` — sensors + tracker attributes |
-| `briihass/bridge/availability` | yes | `online`/`offline` (LWT-backed); referenced by every device's `availability` |
-| `briihass/health` | no | JSON heartbeat (gateways online/offline, queue depths, error counters) |
+| `homeassistant/device/briihass_<id>/config` | yes | Device-based HA Discovery JSON (`dev`+`o`+`cmps`: device_tracker + always-present area sensor + RSSI sensor; voltage/temperature sensors added lazily on first telemetry) |
+| `homeassistant/device/briihass_bridge/config` | yes | Bridge device discovery JSON: the "Ingest OK" connectivity binary_sensor |
+| `briihass/<id>/state` | yes | **bare** `home` or `not_home` — the device_tracker state (reset payload `None` while outage-held in `unknown`/`unavailable` mode) |
+| `briihass/<id>/telemetry` | yes | JSON: `{area, rssi, voltage, temperature, ap_mac, ap_name, last_seen, outage, …}` — area/RSSI/voltage/temperature sensors + tracker attributes |
+| `briihass/bridge/availability` | yes | `online`/`offline` (LWT-backed); referenced by every device's `availability`. Shared by all instances. A live instance republishes `online` if it sees `offline` (self-heal). |
+| `briihass/bridge/owner` | yes | client ID of the most recently connected instance; on shutdown only the owner publishes `offline` (ADR-0002 2026-11-12 addendum) |
+| `briihass/bridge/ingest_availability` | yes | `online`/`offline`; second availability topic on every beacon device (`availability_mode: all`). Goes `offline` only in the `unavailable` outage mode. |
+| `briihass/bridge/ingest` | yes | `ON`/`OFF` — the bridge "Ingest OK" binary_sensor |
+| `briihass/bridge/telemetry` | yes | JSON attributes for "Ingest OK" (`ingest_ok`, `last_ingest`, `last_heartbeat`) |
 
 `<id>` = `briihass_<kind>_<key>` (e.g. iBeacon → `briihass_ibeacon_<uuid_no_dashes>_<major>_<minor>`). See [ADR-0008](docs/adr/0008-generalized-packet-derived-identity.md).
 
@@ -175,7 +184,7 @@ so guest-phone beacons don't pollute HA's entity list.
 | Malformed JSON | 400, logged. |
 | Advert with no stable identity (anonymous/ephemeral) | counted (`briihass_anonymous_adverts_total`), not stored. |
 | Beacon (kind,key) not in the allowlist | dropped from engine path, counter `briihass_unknown_beacon_total{kind,key,ap}`; still recorded in `observations`. |
-| Mosquitto unreachable | Buffer in memory (bounded, ~5 min worth), then drop oldest. Log loss. |
+| Mosquitto unreachable | Keep retrying (the first connect too: paho `ConnectRetry`). Events drained while disconnected are skipped, not buffered; every (re)connect re-asserts current state for all beacons. `briihass_mqtt_connected` reads 0 and alerts. See ADR-0002 2026-11-12 broker-outage addendum. |
 | Sustained POST flood | Per-source-IP rate limit (configurable). |
 | Postgres unreachable at startup | Bridge retries connect (10 attempts) then exits non-zero for K8s restart. |
 

@@ -13,7 +13,7 @@ import (
 )
 
 type zonesPage struct {
-	Commit string
+	chromed
 	Now    time.Time
 	Rows   []zoneRow
 	Notice string
@@ -24,6 +24,19 @@ type zonesPage struct {
 	// button (POST to RetryURL) so the operator can re-run ApplyTopology.
 	RebuildError string
 	RetryURL     string
+
+	// Areas summarises each label: its APs and the beacons currently in
+	// it. Labels feeds the input's suggestion list; Unassigned counts
+	// APs with no area (ignored for presence).
+	Areas      []areaSummary
+	Labels     []string
+	Unassigned int
+}
+
+type areaSummary struct {
+	Label   string
+	APs     int
+	Beacons []string
 }
 
 type zoneRow struct {
@@ -137,8 +150,7 @@ func (s *Server) renderZones(w http.ResponseWriter, r *http.Request, notice, err
 		// would mislead the operator into thinking known zones were
 		// deleted. Bail early with the underlying error visible.
 		s.opts.Logger.Error("admin zones list", "err", kerr)
-		s.render(w, "zones.html", zonesPage{
-			Commit: s.opts.BuildCommit,
+		s.render(w, "zones.html", &zonesPage{
 			Now:    time.Now(),
 			Notice: notice,
 			Error:  "list zones: " + kerr.Error(),
@@ -182,16 +194,58 @@ func (s *Server) renderZones(w http.ResponseWriter, r *http.Request, notice, err
 		return rows[i].APMac < rows[j].APMac
 	})
 
+	if notice == "" && r.URL.Query().Get("saved") == "1" {
+		notice = "Areas saved. Presence uses the new mapping from the next sighting."
+	}
 	page := zonesPage{
-		Commit: s.opts.BuildCommit,
 		Now:    time.Now(),
 		Rows:   rows,
 		Notice: notice,
 		Error:  errMsg,
 	}
+	page.Areas, page.Labels, page.Unassigned = s.areaSummaries(rows)
 	if rebuildErr != "" {
 		page.RebuildError = rebuildErr
 		page.RetryURL = "/admin/zones/refresh-engine"
 	}
-	s.render(w, "zones.html", page)
+	s.render(w, "zones.html", &page)
+}
+
+// areaSummaries groups the rows by label and adds the beacons the engine
+// currently places in each area (outage-held beacons are left out: HA is
+// not being shown their frozen area).
+func (s *Server) areaSummaries(rows []zoneRow) ([]areaSummary, []string, int) {
+	by := map[string]*areaSummary{}
+	unassigned := 0
+	for _, r := range rows {
+		if !r.Known || r.ZoneLabel == "" {
+			unassigned++
+			continue
+		}
+		a := by[r.ZoneLabel]
+		if a == nil {
+			a = &areaSummary{Label: r.ZoneLabel}
+			by[r.ZoneLabel] = a
+		}
+		a.APs++
+	}
+	for _, b := range s.opts.Engine.Snapshot().Beacons {
+		if b.OutageHeld || b.CurrentZone == "" {
+			continue
+		}
+		if a := by[b.CurrentZone]; a != nil {
+			a.Beacons = append(a.Beacons, b.Name)
+		}
+	}
+	labels := make([]string, 0, len(by))
+	for l := range by {
+		labels = append(labels, l)
+	}
+	sort.Strings(labels)
+	out := make([]areaSummary, 0, len(labels))
+	for _, l := range labels {
+		sort.Strings(by[l].Beacons)
+		out = append(out, *by[l])
+	}
+	return out, labels, unassigned
 }

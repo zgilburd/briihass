@@ -13,7 +13,7 @@ for a particular environment belong in a gitignored `CLAUDE.local.md` (copy
 
 ## 1. Prerequisites
 
-- **Go 1.25+** to build from source (or Docker to build the image).
+- **Go 1.27+** to build from source (or Docker to build the image).
 - **A Ruckus vRIoT controller** (validated against 3.1.0.0) running the **BLE
   Scan** plugin, configured to POST to this bridge. See the `ruckus-apis` skill
   in `.claude/skills/` for the verified payload schema and plugin setup.
@@ -32,8 +32,8 @@ make build            # or: go build -o bin/briihass ./cmd/briihass
 make docker-build     # or: docker build -t briihass:dev .
 ```
 
-The image is a multi-stage `golang:1.25` → `distroless/static` build producing a
-single static binary (see `Dockerfile`).
+The image is a multi-stage `golang:1.27` → `distroless/static-debian13` build
+producing a single static binary (see `Dockerfile`).
 
 ## 3. Configuration
 
@@ -54,12 +54,15 @@ ever read from a committed file** — see
 | Variable | Default | Purpose |
 |---|---|---|
 | `MQTT_BROKER_URL` | `tcp://localhost:1883` | Broker URL (`scheme://host:port`). Set this for any non-local broker. |
-| `MQTT_CLIENT_ID` | `briihass` | MQTT client ID. |
+| `MQTT_CLIENT_ID` | `briihass-<POD_NAME or hostname>` | MQTT client ID, used verbatim when set. Leave it unset when running more than one instance (e.g. during a rolling deploy): two live clients sharing an ID knock each other off the broker in a loop. |
+| `POD_NAME` | _(unset → hostname)_ | Instance name for the derived client ID. On Kubernetes, set it from the downward API (`fieldRef: metadata.name`); a name already starting with `briihass` is not doubled. |
 | `INGEST_ALLOWED_CIDRS` | _(empty = allow all)_ | Comma-separated CIDR allowlist for ingest source IPs (belt-and-suspenders alongside `Api-Key`). |
 | `ADMIN_USER` / `ADMIN_PASS` | _(unset = admin UI disabled)_ | HTTP Basic-Auth for the admin UI. If either is unset the admin listener does not start. |
 | `BRIIHASS_TUNABLES_SEED` | `/etc/briihass/tunables-seed.yaml` | Cold-start seed (see §5). |
 | `BRIIHASS_INGEST_ADDR` | `:8080` | Ingest / heartbeat / health listener. |
-| `BRIIHASS_METRICS_ADDR` | `:8081` | Prometheus `/metrics` + MQTT-aware `/ready` (keep internal-only). |
+| `BRIIHASS_METRICS_ADDR` | `:8081` | Prometheus `/metrics`, MQTT-aware `/ready`, and the pump-aware liveness `/health` (keep internal-only). |
+| `BRIIHASS_INGEST_FREEZE_AFTER` | `5s` | Go duration. After this much total `/ingest` silence the presence engine freezes departures, so a broken ingest path never decays beacons to `not_home`. `0` disables. |
+| `BRIIHASS_INGEST_STALE_AFTER` | `30s` | Go duration. After this much silence the bridge declares an ingest outage: the "Ingest OK" binary_sensor goes off and every tracker publishes the `outage_presence_state` tunable (§5). `0` disables outage handling. |
 | `BRIIHASS_ADMIN_ADDR` | `:8082` | Admin UI listener (keep internal-only). |
 
 For local dev, `scripts/dev-creds.sh` manages a mode-600
@@ -89,6 +92,32 @@ recommendations), and mount/point `BRIIHASS_TUNABLES_SEED` at it. Tunables are
 editable live afterward via the admin UI with no restart
 (see [docs/runbooks/tuning.md](docs/runbooks/tuning.md)).
 
+Two global tunables (no per-beacon override) control what Home Assistant sees
+when ingest stops:
+
+- **`outage_presence_state`** (default `away`): what every tracker reports
+  once `/ingest` has been silent for `BRIIHASS_INGEST_STALE_AFTER`.
+  - `away`: trackers go `not_home`, and recovery fires real
+    `not_home → home` edges.
+  - `unknown`: trackers read `unknown`.
+  - `unavailable`: beacon devices go unavailable via
+    `briihass/bridge/ingest_availability`.
+  - `hold`: nothing changes in HA.
+
+  With `unknown`, arrival automations on `to: home` must set
+  `not_from: [unknown]`. With `unavailable`, they must set
+  `not_from: [unavailable, unknown]`, or they fire on every recovery.
+- **`restore_catchup_s`** (default `5`, range 0–600): after an outage, a held
+  beacon stays held until a fresh sighting resolves it. Beacons still
+  unresolved when the window ends are forced `not_home`. The same window runs
+  after a new process's first `/ingest` POST: until it closes, the bridge
+  publishes beacon state only for beacons sighted since boot, and the rest
+  keep the previous instance's retained state. Make it longer than the slowest
+  AP's POST interval.
+
+See [ADR-0006](docs/adr/0006-presence-model-closest-ap-wins.md) and
+[ADR-0002](docs/adr/0002-mqtt-discovery-as-ha-contract.md) (outage addenda).
+
 ## 6. Run
 
 ```bash
@@ -107,7 +136,8 @@ Ports:
 
 - **8080** — `/ingest`, `/heartbeat`, and `/health`. Expose this (behind your
   ingress / reverse proxy with TLS) so the vRIoT controller can reach it.
-- **8081** — Prometheus `/metrics` and `/ready`. Keep internal-only.
+- **8081** — Prometheus `/metrics`, `/ready`, and `/health`. Keep
+  internal-only.
 - **8082** — admin UI. Keep internal-only; gate with an edge SSO layer if
   exposed.
 
@@ -115,7 +145,10 @@ Ports:
 returns 200 once the listener is up, and is what should back your load balancer
 / readiness probe. Ingest persists to Postgres independently of MQTT, so do
 **not** gate ingest readiness on MQTT. `/ready` (port 8081) is MQTT-aware and is
-for metrics/alerting only — it must not back the serving endpoint. Warm boot is
+for metrics/alerting only — it must not back the serving endpoint. `/health` on
+port 8081 is a liveness check: it returns 503 when the telemetry pump has not
+completed a cycle for 60 s (a wedged engine), so it suits a liveness probe.
+Warm boot is
 structural: presence state is rehydrated from Postgres before the ingest
 listener binds, so a 200 from `/health` already implies "presence restored."
 
@@ -135,7 +168,11 @@ becomes an HA device with a `device_tracker` (`home`/`not_home`), an area sensor
 (the AP-derived zone label), and RSSI / battery / temperature sensors as
 telemetry arrives. The bridge re-asserts discovery on `homeassistant/status`
 `online`, and the admin UI has a "Resync HA" button. Bridge availability is
-published via MQTT LWT on `briihass/bridge/availability`.
+published via MQTT LWT on `briihass/bridge/availability`. Instances share that
+topic, and only the instance named on `briihass/bridge/owner` publishes
+`offline` at shutdown, so a rolling deploy doesn't flap it. A bridge device
+also exposes an "Ingest OK" binary_sensor (off during an ingest outage), with
+`last_ingest` / `last_heartbeat` as attributes.
 
 For HA automations, the arrival edge (`not_home → <zone>`) publishes
 immediately; let HA own any "wait before acting" hysteresis via `for:`
