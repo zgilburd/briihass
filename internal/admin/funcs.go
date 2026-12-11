@@ -3,6 +3,8 @@ package admin
 import (
 	"fmt"
 	"html/template"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -13,6 +15,34 @@ var templateFuncs = template.FuncMap{
 			return "—"
 		}
 		return t.UTC().Format(time.RFC3339)
+	},
+	// ago renders seconds as a short duration ("0.4 s", "3 min 12 s").
+	"ago": func(s float64) string {
+		return fmtDuration(time.Duration(s * float64(time.Second)))
+	},
+	// dbm formats a signal level with a typographic minus sign.
+	"dbm": func(v any, prec int) string {
+		switch x := v.(type) {
+		case int:
+			return formatDbm(float64(x), prec)
+		case float64:
+			return formatDbm(x, prec)
+		default:
+			return fmt.Sprint(v) // unexpected type: show it, don't fake 0
+		}
+	},
+	// thousands groups digits: 48211 -> "48,211".
+	"thousands": func(n int64) string {
+		s := strconv.FormatInt(n, 10)
+		neg := strings.HasPrefix(s, "-")
+		s = strings.TrimPrefix(s, "-")
+		for i := len(s) - 3; i > 0; i -= 3 {
+			s = s[:i] + "," + s[i:]
+		}
+		if neg {
+			s = "-" + s
+		}
+		return s
 	},
 	"fmtFloat": func(f float64) string {
 		return fmt.Sprintf("%.2f", f)
@@ -47,4 +77,17 @@ var templateFuncs = template.FuncMap{
 		}
 		return *p
 	},
+}
+
+// formatDbm formats a signal level with a typographic minus sign and no
+// "−0". Shared by the dbm template func and the Tuning chart text.
+func formatDbm(f float64, prec int) string {
+	s := strconv.FormatFloat(f, 'f', prec, 64)
+	if strings.Trim(s, "-0.") == "" {
+		s = strings.TrimPrefix(s, "-")
+	}
+	if strings.HasPrefix(s, "-") {
+		s = "\u2212" + s[1:]
+	}
+	return s
 }

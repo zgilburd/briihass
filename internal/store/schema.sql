@@ -168,6 +168,24 @@ CREATE INDEX IF NOT EXISTS observations_beacon_idx      ON observations (kind, k
 CREATE INDEX IF NOT EXISTS observations_ap_idx          ON observations (ap_mac, observed_at DESC);
 DROP INDEX IF EXISTS observations_beacon_idx_legacy;
 
+-- Small rollup used by /admin/zones to list recently observed APs
+-- without scanning the retention-bounded observations event stream.
+-- Warmed by InsertObservations only; intentionally not backfilled at
+-- startup because the historical scan is what this rollup avoids. As a
+-- consequence the table starts empty after a fresh deploy and refills as
+-- new observations arrive (typically seconds at the normal ~1-2 obs/sec
+-- ingest, though a quiet AP won't reappear until it next scans a beacon), so
+-- /admin/zones may briefly show no observed APs right after a rollout.
+-- One row per AP (ap_mac PK), so the table is tiny (dozens of rows). No
+-- secondary index: ListAPsSince orders by the ap_mac PK and the last_seen
+-- range filters (read + prune) seq-scan a table this size regardless, so a
+-- last_seen index would be pure write overhead on the hot upsert path.
+CREATE TABLE IF NOT EXISTS observed_aps (
+  ap_mac     TEXT PRIMARY KEY,
+  ap_name    TEXT,
+  last_seen  TIMESTAMPTZ NOT NULL
+);
+
 -- Single-row settings the admin UI can edit. Hot-read by the ingest
 -- path via an in-memory snapshot refreshed on save.
 CREATE TABLE IF NOT EXISTS settings (
@@ -186,7 +204,7 @@ ON CONFLICT (id) DO NOTHING;
 -- cold. Without this a restart (deploy, evict, crash) starts every
 -- tracked beacon at not_home and the 20s telemetry pump republishes
 -- not_home before the new pod re-observes the beacon — flapping a
--- present beacon to away mid-deploy (the sticky-arrival regression). One
+-- present beacon to away mid-deploy (the garage-door regression). One
 -- row per tracked (kind, key): the last published zone, the AP backing
 -- it, and the sticky-arrival timestamp so the not_home-suppression
 -- window (ADR-0006) survives the restart too. current_zone='' means
@@ -201,3 +219,32 @@ CREATE TABLE IF NOT EXISTS presence_state (
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (kind, key)
 );
+-- Last known telemetry (Eddystone-TLM) per tracked beacon, so a restart
+-- doesn't drop the HA voltage/temperature components until the next TLM
+-- frame. NULL = never reported.
+ALTER TABLE presence_state ADD COLUMN IF NOT EXISTS battery_mv    INTEGER;
+ALTER TABLE presence_state ADD COLUMN IF NOT EXISTS temperature_c DOUBLE PRECISION;
+
+-- Outage presence state + restoration catch-up timer (global-only
+-- tunables; no per-beacon override). What HA sees while /ingest is stale
+-- and for restore_catchup_s after it recovers. Column defaults migrate
+-- existing rows to the documented defaults (away, 5 s). See ADR-0006
+-- "outage presence state" addendum.
+ALTER TABLE tunables_defaults ADD COLUMN IF NOT EXISTS outage_presence_state TEXT NOT NULL DEFAULT 'away';
+ALTER TABLE tunables_defaults ADD COLUMN IF NOT EXISTS restore_catchup_s INTEGER NOT NULL DEFAULT 5;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'tunables_defaults_outage_presence_state_check') THEN
+    ALTER TABLE tunables_defaults ADD CONSTRAINT tunables_defaults_outage_presence_state_check
+      CHECK (outage_presence_state IN ('away', 'unknown', 'unavailable', 'hold'));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'tunables_defaults_restore_catchup_s_check') THEN
+    ALTER TABLE tunables_defaults ADD CONSTRAINT tunables_defaults_restore_catchup_s_check
+      CHECK (restore_catchup_s BETWEEN 0 AND 600);
+  END IF;
+END $$;
+
+-- Outage-held flag: the beacon was showing its ingest-outage state (not
+-- re-sighted since a stale outage) when persisted. Restored so a restart
+-- mid-outage doesn't republish the frozen pre-outage zone.
+ALTER TABLE presence_state ADD COLUMN IF NOT EXISTS outage_held BOOLEAN NOT NULL DEFAULT FALSE;

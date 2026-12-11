@@ -10,7 +10,7 @@ import (
 )
 
 type settingsPage struct {
-	Commit  string
+	chromed
 	Now     time.Time
 	Current store.Settings
 	Notice  string
@@ -45,14 +45,13 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, notice, 
 		cur = store.Settings{} // explicit zero so the template can't surface stale values
 	}
 	page := settingsPage{
-		Commit:     s.opts.BuildCommit,
 		Now:        time.Now(),
 		Current:    cur,
 		Notice:     notice,
 		Error:      errMsg,
 		LoadFailed: loadFailed,
 	}
-	s.render(w, "settings.html", page)
+	s.render(w, "settings.html", &page)
 }
 
 func (s *Server) handleSettingsPost(w http.ResponseWriter, r *http.Request) {

@@ -26,6 +26,7 @@ import (
 	"briihass/internal/mqtt"
 	"briihass/internal/presence"
 	"briihass/internal/store"
+	"briihass/internal/watchdog"
 )
 
 // commit is set at build time via -ldflags="-X main.commit=...".
@@ -127,12 +128,25 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 	reg := metrics.New()
 	reg.TunablesOrphanOverrides.Set(float64(len(orphans)))
 
+	// Surface swallowed observed_aps rollup failures (InsertObservations
+	// keeps the hot path successful; the rollup that backs /admin/zones
+	// may go stale). Mirrors the obs/raw-post writer onBatchDropped hooks.
+	tunStore.SetOnRollupFailed(func() { reg.ObservedAPsRollupFailed.Inc() })
+
 	// --- MQTT publisher (started first so engine has somewhere to send) ---
+	// Client ID is resolved ONCE per process: MQTT_CLIENT_ID verbatim if
+	// set, else "briihass-<POD_NAME|hostname>". A per-pod ID keeps the
+	// old and new pods of a rolling deploy from session-taking-over each
+	// other; a stable per-process ID lets paho's auto-reconnect resume the
+	// same persistent session.
+	hostname, _ := os.Hostname()
+	mqttClientID := mqtt.ResolveClientID(os.Getenv("MQTT_CLIENT_ID"), os.Getenv("POD_NAME"), hostname)
+	logger.Info("mqtt client id", "client_id", mqttClientID)
 	pub, err := mqtt.New(mqtt.Options{
 		BrokerURL: mqttBroker,
 		Username:  mqttUser,
 		Password:  mqttPass,
-		ClientID:  envOr("MQTT_CLIENT_ID", "briihass"),
+		ClientID:  mqttClientID,
 		Logger:    logger.With("subsys", "mqtt"),
 		OnMarshalFailed: func(kind string) {
 			reg.MQTTMarshalFailed.WithLabelValues(kind).Inc()
@@ -141,10 +155,19 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 	if err != nil {
 		return fmt.Errorf("mqtt publisher: %w", err)
 	}
+	// Startup catch-up (restore_catchup_s): hold the bridge telemetry
+	// during the catch-up window (released early once both timestamps are
+	// known), so the connect-time publish doesn't blank the previous
+	// pod's retained values.
+	startupCatchup := time.Duration(tun.Defaults.RestoreCatchupS) * time.Second
+	pub.BeginStartupCatchup(startupCatchup)
 	if err := pub.Connect(); err != nil {
-		// Don't hard-fail on initial connect; paho's auto-reconnect
-		// will keep trying. Counter + Warn so the cold-start failure is
-		// visible on /metrics, not just in pod logs.
+		// Don't hard-fail on initial connect: paho keeps retrying in the
+		// background (ConnectRetry) and the connect handler re-asserts
+		// all state once it's up. Counter + Warn so the cold-start
+		// failure is visible on /metrics, not just in pod logs; the
+		// briihass_mqtt_connected gauge (alert on it in your monitoring)
+		// stays 0 until the broker is reached.
 		reg.MQTTInitialConnectFailed.Inc()
 		logger.Warn("initial MQTT connect failed; will keep retrying", "err", err)
 	}
@@ -152,6 +175,58 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 	// --- Presence engine ------------------------------------------
 	events := make(chan presence.PresenceEvent, 1024)
 	engine := presence.NewEngine(top, tun, clock.Real{}, events)
+	engine.Logger = logger.With("subsys", "presence")
+	// Until restore_catchup_s after the listener binds, only beacons
+	// sighted since boot publish; the rest keep the previous pod's
+	// retained state, then publish when the window closes.
+	engine.BeginStartupCatchup()
+
+	// --- Ingest freshness (stalled-ingest detection) -------------
+	// /ingest is continuous (~1–2 POSTs/s), so silence means the input
+	// path is broken. Two thresholds: the engine freezes departures after
+	// a short gap (no decay-driven not_home off a broken ingest), and
+	// enters the whole-bridge outage after a longer one; the watchdog
+	// mirrors that outage flag onto the bridge "Ingest OK" sensor, and the
+	// engine publishes every tracker's outage state
+	// (tunable outage_presence_state: away | unknown | unavailable | hold;
+	// only "unavailable" takes the beacon devices' ingest availability
+	// offline). Both recover on the first POST, which opens the
+	// restore_catchup_s window (ADR-0006 outage addendum).
+	freezeAfter, err := envDuration("BRIIHASS_INGEST_FREEZE_AFTER", presence.DefaultIngestFreezeAfter)
+	if err != nil {
+		return err
+	}
+	staleAfter, err := envDuration("BRIIHASS_INGEST_STALE_AFTER", watchdog.DefaultStaleAfter)
+	if err != nil {
+		return err
+	}
+	engine.SetIngestFreezeAfter(freezeAfter)
+	engine.SetIngestOutageAfter(staleAfter)
+	pub.SetOutageMode(tun.Defaults.OutagePresenceState)
+	ingestWD := watchdog.New(watchdog.Options{
+		// One staleness source (audit #6): the watchdog reports the
+		// engine's whole-bridge outage flag instead of running its own
+		// 30 s timer, so "Ingest OK" off <=> engine in outage. The engine
+		// enters the outage on its 1 s Tick and leaves it on the first
+		// POST (OnIngest below calls engine.NoteIngest before
+		// ingestWD.NoteIngest, whose recovery signal re-checks at once).
+		Stale: func() bool {
+			outage, _ := engine.OutageStatus()
+			return outage
+		},
+		OnChange: func(h watchdog.Health) {
+			if h.OK {
+				reg.IngestOK.Set(1)
+			} else {
+				reg.IngestOK.Set(0)
+			}
+			pub.SetIngestHealth(mqtt.IngestHealth{OK: h.OK, LastIngest: h.LastIngest, LastHeartbeat: h.LastHeartbeat})
+		},
+	})
+	reg.IngestOK.Set(1) // healthy until the watchdog says otherwise
+	logger.Info("ingest freshness", "freeze_after", freezeAfter, "stale_after", staleAfter,
+		"outage_presence_state", tun.Defaults.OutagePresenceState.Effective(),
+		"restore_catchup_s", tun.Defaults.RestoreCatchupS)
 
 	// --- Rehydrate presence state (warm boot) ---------------------
 	// Re-assert the last persisted per-beacon zone so a fresh pod does
@@ -172,21 +247,36 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 				continue
 			}
 			snaps = append(snaps, presence.BeaconSnapshot{
-				Beacon:      bk,
-				CurrentZone: r.CurrentZone,
-				CurrentAP:   r.CurrentAP,
-				LastArrival: r.LastArrival,
+				Beacon:       bk,
+				CurrentZone:  r.CurrentZone,
+				CurrentAP:    r.CurrentAP,
+				LastArrival:  r.LastArrival,
+				BatteryMV:    r.BatteryMV,
+				TemperatureC: r.TemperatureC,
+				OutageHeld:   r.OutageHeld,
 			})
 		}
 		logger.Info("presence state rehydrated", "restored", engine.RestoreState(snaps), "rows", len(prows))
 	}
 
-	// On an HA birth ("online") message — or a manual admin resync — the
-	// publisher clears its seen/declared maps; RepublishAll then re-emits
+	// On an HA birth ("online") message, every MQTT (re)connect, or a
+	// manual admin resync, the publisher clears its seen/declared maps; RepublishAll then re-emits
 	// current state for every tracked beacon so discovery config + state
 	// are re-asserted. This is what self-heals HA after a broker re-add /
-	// HA restart / reload without a demote/promote cycle.
-	pub.OnHAOnline = engine.RepublishAll
+	// HA restart / reload without a demote/promote cycle, and what
+	// replaces state changes skipped while the broker was unreachable.
+	// Wired after RestoreState on purpose: a first connect before this
+	// point fires no re-assert, which is right, because the engine is still
+	// cold and the startup catch-up window publishes everything when it
+	// closes. Re-asserting a cold engine would flap every beacon to
+	// not_home.
+	pub.SetOnHAOnline(engine.RepublishAll)
+	// Drop events for beacons no longer tracked, so an event in flight
+	// across a demote can't resurrect the removed HA device (audit #7).
+	pub.SetIsTracked(func(b presence.BeaconKey) bool {
+		_, ok := engine.IsTracked(b)
+		return ok
+	})
 
 	// Wire engine metric hooks.
 	engine.OnEventEmitted = func(ev presence.PresenceEvent) {
@@ -227,7 +317,7 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 		}
 	}
 	// Drops on the engine -> MQTT channel mean an arrival/departure edge
-	// vanished — the arrival SLO breaker. Surface to /metrics and
+	// vanished — the garage-door SLO breaker. Surface to /metrics and
 	// log at most once a second so the log isn't swamped under a stuck
 	// publisher.
 	var lastEventDropLog atomic.Int64
@@ -269,7 +359,7 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 		},
 		// Submit-time drops happen when Postgres is too slow and the
 		// in-memory channel fills — every increment is a sighting row
-		// (often the arrival edge for the arrival SLO) that never
+		// (often the arrival edge for the garage-door SLO) that never
 		// made it to the DB. Rate-limited Warn mirrors the engine and
 		// publisher drop hooks above.
 		OnSubmitDropped: func(o store.Observation) {
@@ -317,7 +407,15 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 		APIKey:             apiKey,
 		AllowedSourceCIDRs: allowedSourceCIDRs,
 		PresenceSubmit:     engine.Submit,
+		OnIngest: func() {
+			engine.NoteIngest()
+			ingestWD.NoteIngest()
+			reg.IngestLastTimestamp.SetToCurrentTime()
+		},
+		OnIngestDone: engine.NoteIngestDone,
 		OnHeartbeat: func(online, offline []string) {
+			ingestWD.NoteHeartbeat()
+			reg.HeartbeatLastTimestamp.SetToCurrentTime()
 			hbState.set(online, offline)
 			logger.Info("heartbeat", "online", len(online), "offline", len(offline))
 		},
@@ -388,7 +486,7 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 		adminSrv, err := admin.New(admin.Options{
 			User:            adminUser,
 			Pass:            adminPass,
-			Engine:          engine,
+			Engine:          outageAwareEngine{Engine: engine, pub: pub},
 			Store:           tunStore,
 			CurrentTunables: tun,
 			Heartbeat:       hbState.get,
@@ -433,6 +531,12 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 		logger.Warn("admin UI disabled (ADMIN_USER/ADMIN_PASS not set)")
 	}
 
+	// pumpLastTick holds the monotonic offset (time.Since(processStart),
+	// ns) of the last completed RepublishAll, so an NTP wall-clock step
+	// can neither trip nor mask the liveness check.
+	var pumpLastTick atomic.Int64
+	pumpLastTick.Store(int64(time.Since(processStart)))
+
 	ingestHTTP := &http.Server{
 		Addr:              ingestAddr,
 		Handler:           ingestSrv.Routes(),
@@ -440,7 +544,7 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 	}
 	metricsHTTP := &http.Server{
 		Addr:              metricsAddr,
-		Handler:           metricsHandler(reg, pub),
+		Handler:           metricsHandler(reg, pub, &pumpLastTick),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -510,6 +614,7 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 		defer wg.Done()
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
+		var lastSkipped uint64
 		for {
 			select {
 			case <-ctx.Done():
@@ -517,6 +622,10 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 			case <-t.C:
 				st := pub.Stats()
 				reg.MQTTQueueDepth.Set(float64(st.QueueDepth))
+				if st.Skipped > lastSkipped {
+					reg.MQTTSkipped.Add(float64(st.Skipped - lastSkipped))
+					lastSkipped = st.Skipped
+				}
 				if st.Connected {
 					reg.MQTTConnected.Set(1)
 				} else {
@@ -533,10 +642,15 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 	// w.r.t. the state machine; config is only re-published when a
 	// component is newly declared, so steady-state traffic is one state
 	// JSON per beacon per tick.
+	//
+	// pumpLastTick (unix nanos) records each completed RepublishAll; the
+	// metrics-port /health liveness check fails when it goes stale, which
+	// catches a wedged engine (RepublishAll takes the engine mutex) that
+	// would otherwise keep the MQTT session — and so HA availability — up.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		t := time.NewTicker(20 * time.Second)
+		t := time.NewTicker(telemetryPumpInterval)
 		defer t.Stop()
 		for {
 			select {
@@ -544,8 +658,16 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 				return
 			case <-t.C:
 				engine.RepublishAll()
+				pumpLastTick.Store(int64(time.Since(processStart)))
 			}
 		}
+	}()
+
+	// Ingest watchdog -> HA availability + "Ingest OK" sensor.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ingestWD.Run(ctx)
 	}()
 
 	// Persist the presence snapshot so a restart boots warm (rehydrated
@@ -558,11 +680,14 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 		rows := make([]store.PresenceStateRow, 0, len(snap.Beacons))
 		for _, bs := range snap.Beacons {
 			rows = append(rows, store.PresenceStateRow{
-				Kind:        string(bs.Beacon.Kind()),
-				Key:         bs.Beacon.Key(),
-				CurrentZone: bs.CurrentZone,
-				CurrentAP:   bs.CurrentAP,
-				LastArrival: bs.LastArrival,
+				Kind:         string(bs.Beacon.Kind()),
+				Key:          bs.Beacon.Key(),
+				CurrentZone:  bs.CurrentZone,
+				CurrentAP:    bs.CurrentAP,
+				LastArrival:  bs.LastArrival,
+				BatteryMV:    bs.BatteryMV,
+				TemperatureC: bs.TemperatureC,
+				OutageHeld:   bs.OutageHeld,
 			})
 		}
 		if err := tunStore.SavePresenceState(ctx, rows); err != nil {
@@ -591,6 +716,12 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 	// K8s never restarts because nothing fails health checks. With
 	// it, <-ctx.Done() below unblocks, the orderly drain runs, and
 	// the pod exits cleanly so the restartPolicy can take over.
+	// Boot (Postgres load, RestoreState, MQTT connect) is not ingest
+	// silence: re-seed both freshness references right before binding.
+	engine.StartIngestClock() // also arms the startup catch-up (window opens at the first POST)
+	pub.StartStartupCatchupClock()
+	ingestWD.Start()
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -626,6 +757,16 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 	<-ctx.Done()
 	logger.Info("shutdown signal received; draining...")
 
+	// Leave MQTT FIRST. In a rolling deploy the replacement pod is already
+	// Ready and publishing, so anything this pod sends from here on can
+	// only overwrite fresher state. Close stops the availability
+	// self-heal, publishes the retained bridge "offline" only if no newer
+	// instance has claimed briihass/bridge/owner (i.e. this is a real
+	// scale-down, not a handoff), then sends a clean DISCONNECT so the LWT
+	// does not fire. The publisher's Run loop has already exited on ctx,
+	// so no queued presence events are lost by closing before the drain.
+	_ = pub.Close()
+
 	// Stop HTTP listeners first so no new sightings enter.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
@@ -656,7 +797,6 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 	persistPresence(flushCtx)
 	flushCancel()
 
-	_ = pub.Close()
 	return nil
 }
 
@@ -665,13 +805,35 @@ func run(logger *slog.Logger, tunablesSeedPath, ingestAddr, metricsAddr, adminAd
 // before K8s rolls the pod.
 const readyAfter = 60 * time.Second
 
-func metricsHandler(reg *metrics.Registry, pub *mqtt.Publisher) http.Handler {
+// telemetryPumpInterval is the RepublishAll cadence; pumpStaleAfter is
+// the metrics-port /health liveness bound on it (3 missed ticks).
+const (
+	telemetryPumpInterval = 20 * time.Second
+	pumpStaleAfter        = 3 * telemetryPumpInterval
+)
+
+// processStart is the monotonic base for pumpLastTick.
+var processStart = time.Now()
+
+func metricsHandler(reg *metrics.Registry, pub *mqtt.Publisher, pumpLastTick *atomic.Int64) http.Handler {
 	mux := http.NewServeMux()
 	startedAt := time.Now()
 	mux.Handle("/metrics", reg.Handler())
-	// /health is liveness: the process is up and the HTTP listener is
-	// answering. Used by K8s livenessProbe.
+	// /health is liveness: the process is up, the HTTP listener is
+	// answering, AND the telemetry pump completed a RepublishAll within
+	// pumpStaleAfter (a wedged engine holds its mutex and stalls the
+	// pump). NOTE: this check is only exercised if your liveness probe
+	// targets :8081/health; a probe on the INGEST port's /health (8080)
+	// never sees it. The
+	// ingest-port /health stays unconditional (CLAUDE.md: never gate
+	// ingest readiness).
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		if pumpLastTick != nil {
+			if age := time.Since(processStart) - time.Duration(pumpLastTick.Load()); age > pumpStaleAfter {
+				http.Error(w, fmt.Sprintf("telemetry pump stalled for %s", age.Round(time.Second)), http.StatusServiceUnavailable)
+				return
+			}
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
@@ -752,6 +914,20 @@ func loadTopologyFromStore(ctx context.Context, s *store.Postgres) (*config.Topo
 	return top, nil
 }
 
+// envDuration parses a Go duration from env key (e.g. "30s"), returning
+// dflt when unset. "0" disables the corresponding check.
+func envDuration(key string, dflt time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return dflt, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q: %w", key, v, err)
+	}
+	return d, nil
+}
+
 func envOr(key, dflt string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -801,4 +977,24 @@ func fmtInt(n int64) string {
 		buf[pos] = '-'
 	}
 	return string(buf[pos:])
+}
+
+// outageAwareEngine is the admin UI's engine handle: a tunables save also
+// hands the (global) outage_presence_state to the MQTT publisher, so a
+// switch into or out of "unavailable" mode re-publishes the beacon
+// devices' ingest availability live. The engine reads the mode itself
+// from the applied tunables.
+type outageAwareEngine struct {
+	*presence.Engine
+	pub *mqtt.Publisher
+}
+
+// The admin header's Ingest pill reads the engine's ingest clock.
+var _ admin.IngestHealthReporter = outageAwareEngine{}
+
+func (o outageAwareEngine) ApplyTunables(t *config.Tunables) {
+	o.Engine.ApplyTunables(t)
+	if t != nil {
+		o.pub.SetOutageMode(t.Defaults.OutagePresenceState)
+	}
 }

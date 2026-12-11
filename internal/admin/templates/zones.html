@@ -1,15 +1,9 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>briihass — zones</title>
-<link rel="stylesheet" href="/admin-static/style.css">
+{{ template "head" . }}
 </head>
 <body>
-<header>
-  <h1>briihass <span class="muted">zones</span></h1>
-  {{ template "nav" "zones" }}
-</header>
+{{ template "top" . }}
+<main>
+<div class="pagehead"><h1>Areas</h1></div>
 
 {{ if .Notice }}<section class="notice"><p>{{ .Notice }}</p></section>{{ end }}
 {{ if .Error }}<section class="errors"><p>{{ .Error }}</p></section>{{ end }}
@@ -23,42 +17,63 @@
 </section>
 {{ end }}
 
-<section>
-  <p class="muted small">Each AP MAC maps to a zone label that becomes the HA device_tracker state. APs without a label are excluded from presence resolution.</p>
-  <table>
+<p class="lede">Each access point belongs to one area. A beacon's area sensor in Home Assistant (<code>&lt;entity&gt;_area</code>) shows the area of the AP that hears it best; the device tracker itself is only <code>home</code> or <code>not_home</code>. An AP with no area is ignored when working out presence.</p>
+
+{{ if or .Areas .Unassigned }}
+<div class="areasum">
+  {{ range .Areas }}
+  <div class="a"><b>{{ .Label }}</b><span>{{ .APs }} AP{{ if ne .APs 1 }}s{{ end }}, {{ if .Beacons }}{{ range $i, $b := .Beacons }}{{ if $i }}, {{ end }}{{ $b }}{{ end }} {{ if eq (len .Beacons) 1 }}is{{ else }}are{{ end }} here{{ else }}no beacons{{ end }}</span></div>
+  {{ end }}
+  {{ if .Unassigned }}<div class="a none"><b>no area</b><span>{{ .Unassigned }} AP{{ if ne .Unassigned 1 }}s{{ end }} ignored</span></div>{{ end }}
+</div>
+{{ end }}
+
+<section class="card table-card">
+  {{ if .Rows }}
+  <div class="tablewrap">
+  <table class="stack">
     <thead>
-      <tr><th>AP MAC</th><th>AP name (observed)</th><th>zone label</th><th>actions</th></tr>
+      <tr><th>Access point</th><th>MAC</th><th>Area</th><th>Used for presence</th><th><span class="vh">Actions</span></th></tr>
     </thead>
     <tbody>
-      {{ range .Rows }}
+      {{ range $i, $r := .Rows }}
       <tr>
-        <td><code>{{ .APMac }}</code>{{ if not .Known }} <span class="muted small">(unassigned)</span>{{ end }}</td>
-        <td>{{ .APName }}</td>
-        <td>
-          <form method="post" action="/admin/zones" style="display:inline">
+        <td><b>{{ if .APName }}{{ .APName }}{{ else }}<span class="muted">unnamed</span>{{ end }}</b></td>
+        <td data-l="MAC"><code>{{ .APMac }}</code></td>
+        <td data-l="Area"><input type="text" form="zone-{{ $i }}" name="zone_label" value="{{ .ZoneLabel }}" list="area-list" placeholder="Pick or type an area" required pattern="[a-z][a-z0-9_]{0,63}" title="Lowercase letters, digits and underscores, starting with a letter" aria-label="Area for {{ if .APName }}{{ .APName }}{{ else }}{{ .APMac }}{{ end }}"></td>
+        <td data-l="Used for presence">{{ if .Known }}Yes{{ else }}<span class="state held">Ignored</span>{{ end }}</td>
+        <td class="actions">
+          <form method="post" action="/admin/zones" id="zone-{{ $i }}" class="rowform">
             <input type="hidden" name="ap_mac" value="{{ .APMac }}">
             <input type="hidden" name="ap_name" value="{{ .APName }}">
-            <input type="text" name="zone_label" value="{{ .ZoneLabel }}" placeholder="zone_a" required>
-            <button type="submit">save</button>
+            <button type="submit" class="{{ if .Known }}quiet {{ end }}small">Save</button>
           </form>
-        </td>
-        <td>
           {{ if .Known }}
-          <form method="post" action="/admin/zones" style="display:inline">
-            <input type="hidden" name="ap_mac" value="{{ .APMac }}">
-            <input type="hidden" name="action" value="delete">
-            <button type="submit" class="danger" onclick="return confirm('Delete zone for {{ .APMac }}?')">delete</button>
-          </form>
+          <details class="popover">
+            <summary class="btn danger small">Remove area</summary>
+            <div class="popover-panel">
+              <p><b>Remove the area from {{ if .APName }}{{ .APName }}{{ else }}{{ .APMac }}{{ end }}?</b> The AP is then ignored when working out presence.</p>
+              <form method="post" action="/admin/zones">
+                <input type="hidden" name="ap_mac" value="{{ .APMac }}">
+                <input type="hidden" name="action" value="delete">
+                <button type="submit" class="danger small">Remove area</button>
+              </form>
+            </div>
+          </details>
           {{ end }}
         </td>
       </tr>
       {{ end }}
     </tbody>
   </table>
+  </div>
+  {{ else }}
+  <p class="empty pad">No access points yet. They appear here once they have reported a beacon.</p>
+  {{ end }}
+  <datalist id="area-list">{{ range .Labels }}<option value="{{ . }}"></option>{{ end }}</datalist>
 </section>
-
-<footer>
-  <p class="muted small">briihass commit <code>{{ .Commit }}</code></p>
-</footer>
+<p class="muted small" style="margin: 0; max-width: 68ch">Access points appear here once they have reported a beacon. Area names are lowercase with underscores, for example <code>side_gate</code>. The field suggests the areas you already use, so a typo does not create a new one by accident.</p>
+</main>
+{{ template "foot" . }}
 </body>
 </html>

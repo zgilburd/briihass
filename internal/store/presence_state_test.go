@@ -53,6 +53,32 @@ func TestPresenceState_RoundTrip(t *testing.T) {
 	}
 }
 
+// TestPresenceState_TelemetryRoundTrip pins that last known battery /
+// temperature persist across restarts and that NULL round-trips as nil.
+func TestPresenceState_TelemetryRoundTrip(t *testing.T) {
+	s := testPostgres(t)
+	ctx := context.Background()
+
+	batt, temp := 2950, 18.25
+	in := []PresenceStateRow{
+		{Kind: "ibeacon", Key: "uuid_1_1", BatteryMV: &batt, TemperatureC: &temp},
+		{Kind: "ibeacon", Key: "uuid_2_2"},
+	}
+	if err := s.SavePresenceState(ctx, in); err != nil {
+		t.Fatalf("SavePresenceState: %v", err)
+	}
+	got := loadSortedPresence(t, s, ctx)
+	if len(got) != 2 {
+		t.Fatalf("got %d rows, want 2", len(got))
+	}
+	if got[0].BatteryMV == nil || *got[0].BatteryMV != batt || got[0].TemperatureC == nil || *got[0].TemperatureC != temp {
+		t.Errorf("row0 telemetry = %v/%v, want %d/%v", got[0].BatteryMV, got[0].TemperatureC, batt, temp)
+	}
+	if got[1].BatteryMV != nil || got[1].TemperatureC != nil {
+		t.Errorf("row1 telemetry = %v/%v, want nil/nil", got[1].BatteryMV, got[1].TemperatureC)
+	}
+}
+
 func TestPresenceState_FullReplace(t *testing.T) {
 	s := testPostgres(t)
 	ctx := context.Background()
@@ -100,5 +126,23 @@ func TestPresenceState_RejectsEmptyKindKey(t *testing.T) {
 	}
 	if err := s.SavePresenceState(ctx, []PresenceStateRow{{Kind: "ibeacon", Key: ""}}); err == nil {
 		t.Fatal("expected error for empty key")
+	}
+}
+
+// outage_held round-trips, so a restart mid-outage restores the held
+// state instead of republishing the frozen zone.
+func TestPresenceState_OutageHeldRoundTrip(t *testing.T) {
+	s := testPostgres(t)
+	ctx := context.Background()
+	in := []PresenceStateRow{
+		{Kind: "ibeacon", Key: "uuid_1_1", CurrentZone: "zone_a", OutageHeld: true},
+		{Kind: "ibeacon", Key: "uuid_2_2", CurrentZone: "zone_b"},
+	}
+	if err := s.SavePresenceState(ctx, in); err != nil {
+		t.Fatalf("SavePresenceState: %v", err)
+	}
+	got := loadSortedPresence(t, s, ctx)
+	if len(got) != 2 || !got[0].OutageHeld || got[0].CurrentZone != "zone_a" || got[1].OutageHeld {
+		t.Fatalf("outage_held round-trip = %+v", got)
 	}
 }

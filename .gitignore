@@ -1,11 +1,6 @@
 # Vendor docs (support-gated; never commit)
 vendor-docs/
 
-# Environment-specific local instructions (deployment, CI, secret wiring).
-# Kept on the operator's disk, never committed. Copy CLAUDE.local.md.example
-# to start; the .example template stays tracked.
-CLAUDE.local.md
-
 # Plaintext secrets — never commit. Dev creds live OUTSIDE the repo at
 # ~/.config/briihass/credentials.env (mode 600). See ADR-0003.
 .env
@@ -65,3 +60,8 @@ Thumbs.db
 # Node (if any tooling ever needs it)
 node_modules/
 old-context/
+
+# Environment-specific local instructions (deployment, CI, secret wiring).
+# Kept on the operator's disk, never committed. Copy CLAUDE.local.md.example
+# to start; the .example template stays tracked.
+CLAUDE.local.md

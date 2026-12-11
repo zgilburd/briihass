@@ -39,7 +39,7 @@ distroless final image.
 
 ## Considered and rejected
 
-- **TypeScript/Node 22.** Matches the user's typical stack but produces
+- **TypeScript/Node 22.** A common, familiar stack, but produces
   larger images, has a heavier runtime, and the MQTT + HTTP-server combo
   doesn't get materially easier than in Go for this scope.
 - **Python 3.12.** Best BLE-advert parsing ecosystem, but we only parse

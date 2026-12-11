@@ -2,6 +2,7 @@ package admin
 
 import (
 	"fmt"
+	"html/template"
 	"net/http"
 	"strconv"
 
@@ -9,12 +10,19 @@ import (
 )
 
 type tunablesPage struct {
-	Commit       string
+	chromed
 	Tunables     *config.Tunables
+	OutageModes  []outageModeOption
 	BeaconNames  []string // names from snapshot, sorted
 	Notice       string
 	Errors       []string
 	FormReposted bool
+
+	// Rendered groups (see tuning.go).
+	QuietInputs   []tuneInput
+	ArrivalInputs []tuneInput
+	Overrides     []tuneOverride
+	Chart         decayChart
 }
 
 // handleTunables serves GET (form pre-filled with current values) and
@@ -22,11 +30,14 @@ type tunablesPage struct {
 func (s *Server) handleTunables(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		s.renderTunables(w, tunablesPage{
-			Commit:      s.opts.BuildCommit,
+		page := tunablesPage{
 			Tunables:    s.currentTunables(),
 			BeaconNames: s.beaconNames(),
-		})
+		}
+		if r.URL.Query().Get("saved") == "1" {
+			page.Notice = "Tuning saved and applied. The presence engine picked it up without a restart."
+		}
+		s.renderTunables(w, page)
 	case http.MethodPost:
 		s.handleTunablesPost(w, r)
 	default:
@@ -35,7 +46,37 @@ func (s *Server) handleTunables(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) renderTunables(w http.ResponseWriter, page tunablesPage) {
-	s.render(w, "tunables.html", page)
+	page.OutageModes = outageModeOptions
+	def := defaultsResolved(page.Tunables)
+	page.QuietInputs = defaultInputs(quietFields, def)
+	page.ArrivalInputs = defaultInputs(arrivalFields, def)
+	page.Overrides = beaconOverrides(page.Tunables, page.BeaconNames)
+	page.Chart = newDecayChart(def, defaultChartExample)
+	s.render(w, "tunables.html", &page)
+}
+
+// outageModeOption is one entry in the outage_presence_state dropdown
+// and one row of the comparison table under it.
+type outageModeOption struct {
+	Value    config.OutagePresenceState
+	Label    string
+	Name     string // table row name
+	Tracker  template.HTML
+	Devices  string
+	Recovery template.HTML
+}
+
+// outageModeOptions is the dropdown content, default first. The HTML
+// fields are constant strings written here, never user input.
+var outageModeOptions = []outageModeOption{
+	{config.OutageAway, "away (default)", "Away", "<code>not_home</code>", "Stay available",
+		"Real <code>not_home</code> to <code>home</code> changes, which fire arrival automations, as they would for a returning car."},
+	{config.OutageUnknown, "unknown", "Unknown", "<code>unknown</code>", "Stay available",
+		"<code>unknown</code> to <code>home</code>. Automations fire unless they exclude it."},
+	{config.OutageUnavailable, "unavailable", "Unavailable", "<code>unavailable</code>", "Go unavailable",
+		"<code>unavailable</code> to <code>home</code>. Automations fire unless they exclude it."},
+	{config.OutageHold, "hold", "Hold", "Last state kept", "Stay available",
+		"Nothing changes. The bridge Ingest OK sensor is the only sign of the outage."},
 }
 
 func (s *Server) beaconNames() []string {
@@ -63,7 +104,6 @@ func (s *Server) handleTunablesPost(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(errs) > 0 {
 		s.renderTunables(w, tunablesPage{
-			Commit:       s.opts.BuildCommit,
 			Tunables:     candidate, // show the user's edits, not the saved values
 			BeaconNames:  beaconNames,
 			Errors:       errs,
@@ -75,7 +115,6 @@ func (s *Server) handleTunablesPost(w http.ResponseWriter, r *http.Request) {
 	if err := s.opts.Store.SaveAll(r.Context(), candidate); err != nil {
 		s.opts.Logger.Error("admin tunables save", "err", err)
 		s.renderTunables(w, tunablesPage{
-			Commit:       s.opts.BuildCommit,
 			Tunables:     candidate,
 			BeaconNames:  beaconNames,
 			Errors:       []string{"save failed: " + err.Error()},
@@ -107,6 +146,13 @@ func parseTunablesForm(r *http.Request, cur *config.Tunables, beaconNames []stri
 	d.StickyAfterArrivalS = parseIntField(r, "default_sticky_after_arrival_s", cur.Defaults.StickyAfterArrivalS, &errs)
 	d.HysteresisDb = parseFloatField(r, "default_hysteresis_db", cur.Defaults.HysteresisDb, &errs)
 	d.ConfirmCount = parseIntField(r, "default_confirm_count", cur.Defaults.ConfirmCount, &errs)
+	// Global-only outage knobs (no per-beacon override). An absent field
+	// keeps the current value; Validate rejects an unknown mode.
+	d.OutagePresenceState = cur.Defaults.OutagePresenceState
+	if raw := r.FormValue("outage_presence_state"); raw != "" {
+		d.OutagePresenceState = config.OutagePresenceState(raw)
+	}
+	d.RestoreCatchupS = parseIntField(r, "restore_catchup_s", cur.Defaults.RestoreCatchupS, &errs)
 
 	out := &config.Tunables{
 		Defaults: d,

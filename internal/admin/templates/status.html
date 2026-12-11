@@ -1,94 +1,165 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>briihass — status</title>
-<meta http-equiv="refresh" content="5">
-<link rel="stylesheet" href="/admin-static/style.css">
+{{ if .Fragment }}{{ template "health" . }}
+{{ template "status-main" . }}{{ else -}}
+{{ template "head" . }}
+<noscript><meta http-equiv="refresh" content="5"></noscript>
 </head>
 <body>
-<header>
-  <h1>briihass <span class="muted">status</span></h1>
-  {{ template "nav" "status" }}
-</header>
-
-<section>
-  <p class="muted small">As of {{ fmtTime .Now }}. Auto-refresh every 5 s.</p>
-
-  {{ if .Beacons }}
-  {{ range .Beacons }}
-  <article class="beacon">
-    <h2>{{ .Name }} <span class="muted small">({{ .Kind }} &middot; {{ .Key }})</span></h2>
-    <p>
-      <strong>State:</strong> <code>{{ .CurrentZone }}</code>
-      {{ if .CurrentAP }} <span class="muted">via {{ .CurrentAP }}</span>{{ end }}
-      {{ if .StickyActive }} <span class="badge">sticky</span>{{ end }}
-    </p>
-    <p class="muted small">Last arrival: {{ fmtTime .LastArrival }}</p>
-
-    {{ if .APs }}
-    <table>
-      <thead>
-        <tr>
-          <th>AP MAC</th>
-          <th>AP name</th>
-          <th class="num">last RSSI</th>
-          <th class="num">EWMA</th>
-          <th class="num">effective</th>
-          <th class="num">age</th>
-          <th>presence</th>
-        </tr>
-      </thead>
-      <tbody>
-        {{ range .APs }}
-        <tr>
-          <td><code>{{ .Mac }}</code></td>
-          <td>{{ .Name }}</td>
-          <td class="num">{{ .LastRSSI }}</td>
-          <td class="num">{{ fmtFloat .EWMARSSI }}</td>
-          <td class="num">{{ fmtFloat .EffectiveRSSI }}</td>
-          <td class="num">{{ fmtAge .AgeSeconds }}</td>
-          <td>{{ if .InPresence }}<span class="ok">yes</span>{{ else }}<span class="muted">no</span>{{ end }}</td>
-        </tr>
-        {{ end }}
-      </tbody>
-    </table>
-    {{ else }}
-    <p class="muted small">No AP has reported this beacon yet.</p>
-    {{ end }}
-  </article>
-  {{ end }}
-  {{ else }}
-  <p class="muted">No beacons tracked. Promote one from <a href="/admin/devices">/admin/devices</a>.</p>
-  {{ end }}
-</section>
-
-<section>
-  <h2>Heartbeat</h2>
-  {{ if .Heartbeat.Known }}
-    <p>{{ len .Heartbeat.Online }} gateway(s) online, {{ len .Heartbeat.Offline }} offline.</p>
-    {{ if .Heartbeat.Online }}<p class="muted small">Online: {{ range .Heartbeat.Online }}<code>{{ . }}</code> {{ end }}</p>{{ end }}
-    {{ if .Heartbeat.Offline }}<p class="muted small">Offline: {{ range .Heartbeat.Offline }}<code>{{ . }}</code> {{ end }}</p>{{ end }}
-  {{ else }}
-    <p class="muted">No heartbeat received yet.</p>
-  {{ end }}
-</section>
-
-<section>
-  <h2>MQTT publisher</h2>
-  {{ if .MQTT.Known }}
-    <p>
-      <strong>Connected:</strong> {{ if .MQTT.Connected }}<span class="ok">yes</span>{{ else }}<span class="bad">no</span>{{ end }}.
-      Queue {{ .MQTT.QueueDepth }} / {{ .MQTT.QueueCapacity }}.
-      OK {{ .MQTT.PublishOK }}, errors {{ .MQTT.PublishErr }}, dropped {{ .MQTT.Dropped }}.
-    </p>
-  {{ else }}
-    <p class="muted">No MQTT status wired.</p>
-  {{ end }}
-</section>
-
-<footer>
-  <p class="muted small">briihass commit <code>{{ .Commit }}</code></p>
-</footer>
+{{ template "top" . }}
+{{ template "status-main" . }}
+{{ template "foot" . }}
+<script>
+/* Refresh in place: swap the health pills and <main> every 2 s, paused in
+   a hidden tab and while text in <main> is selected; focus is restored. Without JS the <noscript> meta refresh reloads instead. */
+(function () {
+  var busy = false;
+  function selecting() {
+    var sel = window.getSelection();
+    return sel && !sel.isCollapsed && sel.rangeCount > 0 &&
+      document.querySelector('main').contains(sel.getRangeAt(0).commonAncestorContainer);
+  }
+  /* Where focus is inside <main>, as something findable in the new copy. */
+  function focusKey() {
+    var a = document.activeElement, m = document.querySelector('main');
+    if (!a || !m.contains(a)) return null;
+    var d = a.closest('details[data-k]');
+    if (d) return { k: d.dataset.k };
+    if (a.getAttribute('href')) return { href: a.getAttribute('href') };
+    return null;
+  }
+  function refocus(f, main) {
+    if (!f) return;
+    var el = f.k != null
+      ? Array.prototype.find.call(main.querySelectorAll('details[data-k]'), function (d) { return d.dataset.k === f.k; })
+      : main.querySelector('a[href="' + CSS.escape(f.href) + '"]');
+    if (el && f.k != null) el = el.querySelector('summary');
+    if (el) el.focus({ preventScroll: true });
+  }
+  function tick() {
+    /* Don't yank a selection the operator is making or copying. */
+    if (document.hidden || busy || selecting()) return;
+    busy = true;
+    var ctl = new AbortController(), timer = setTimeout(function () { ctl.abort(); }, 5000);
+    fetch('/admin/status?fragment=1', { credentials: 'same-origin', cache: 'no-store', signal: ctl.signal })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.text(); })
+      .then(function (html) {
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+        var main = doc.querySelector('main'), health = doc.querySelector('.health');
+        if (!main || !health) throw new Error('bad fragment');
+        var open = {};
+        document.querySelectorAll('main details[data-k]').forEach(function (d) { open[d.dataset.k] = d.open; });
+        main.querySelectorAll('details[data-k]').forEach(function (d) { if (d.dataset.k in open) d.open = open[d.dataset.k]; });
+        var f = focusKey();
+        document.querySelector('main').replaceWith(main);
+        refocus(f, main);
+        document.querySelector('.health').replaceWith(health);
+        document.body.classList.remove('live-failed');
+      })
+      .catch(function () { document.body.classList.add('live-failed'); })
+      .then(function () { clearTimeout(timer); busy = false; });
+  }
+  document.body.classList.add('live');
+  setInterval(tick, 2000);
+  document.addEventListener('visibilitychange', tick);
+})();
+</script>
 </body>
 </html>
+{{- end }}
+
+{{ define "status-main" -}}
+<main id="status-main">
+<div class="pagehead">
+  <h1>Status</h1>
+  <span class="muted num">As of {{ .Now.UTC.Format "15:04:05" }} UTC.
+    <span class="live-on">Updates every 2 s without reloading the page.</span>
+    <span class="live-off">Reloads every 5 s.</span>
+    <span class="live-err">Live update failed, retrying.</span></span>
+</div>
+
+{{ with .Banner }}
+<div class="banner warn" role="status">
+  <p><b>{{ .Title }}</b> {{ .Body }}</p>
+  {{ if .Link }}<p><a href="/admin/tunables#outage">Change the outage state in Tuning</a></p>{{ end }}
+</div>
+{{ end }}
+
+{{ if .Beacons }}
+<p class="legend">
+  <span><i class="l-in"></i>Signal an AP counts as present</span>
+  <span><i class="l-decay"></i>Lost to decay since the last sighting</span>
+  <span><i class="l-floor"></i>Presence floor</span>
+</p>
+
+{{ range .Beacons }}
+<article class="card beacon">
+  <div class="beacon-head">
+    <div>
+      <h2>{{ .Name }}</h2>
+      <p class="ident"><span class="kind">{{ .KindLabel }}</span> <code>{{ .Key }}</code></p>
+    </div>
+    <div class="beacon-state">
+      <span class="state {{ .StateClass }}" title="Home Assistant device_tracker state">{{ .HAState }}</span>
+      {{ if .Area }}<span>{{ if .OutageHeld }}was {{ end }}in <b class="mono">{{ .Area }}</b></span>{{ end }}
+      {{ if .HeldLabel }}<span class="muted">{{ .HeldLabel }}</span>{{ end }}
+    </div>
+  </div>
+  {{ if .HeldNote }}<p class="note">{{ .HeldNote }}</p>{{ end }}
+  {{ if .Facts }}
+  <dl class="facts">
+    {{ range .Facts }}<div><dt>{{ .Label }}</dt><dd>{{ .Value }}</dd></div>{{ end }}
+  </dl>
+  {{ end }}
+
+  {{ if .APs }}
+  <div class="signals{{ if .Frozen }} frozen{{ end }}">
+    {{ $floorAt := .FloorAt }}
+    {{ range .APs }}
+    <div class="sig{{ if .InPresence }} in{{ end }}">
+      <div class="sig-ap"><b>{{ if .Name }}{{ .Name }}{{ else }}{{ .Mac }}{{ end }}</b>{{ if .Area }}<span class="muted mono">{{ .Area }}</span>{{ end }}{{ if .Closest }}<span class="tag">closest</span>{{ end }}</div>
+      <div class="track" aria-hidden="true"><span class="fill" style="width: {{ .FillPct }}%"></span><span class="decay" style="left: {{ .FillPct }}%; width: {{ .DecayPct }}%"></span><span class="floor" style="left: {{ $floorAt }}%"></span></div>
+      <div class="sig-dbm">{{ dbm .EffectiveRSSI 0 }}</div>
+      <div class="sig-age">{{ .Age }}</div>
+    </div>
+    {{ end }}
+    <div class="axis" aria-hidden="true"><span></span><div class="scale"><span class="t-min" style="left: 0%">−100</span><span class="floorlab" style="left: {{ .FloorAt }}%">floor {{ dbm .Floor 0 }}</span><span class="t-80" style="left: 33.3%">−80</span><span style="left: 66.7%">−60</span><span class="t-max" style="left: 100%">−40 dBm</span></div><span></span><span></span></div>
+  </div>
+  <details class="raw" data-k="{{ .Name }}">
+    <summary>Exact numbers</summary>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Access point</th><th>MAC</th><th class="r">Last RSSI</th><th class="r">Smoothed</th><th class="r">After decay</th><th class="r">Heard</th><th>Present</th></tr></thead>
+      <tbody>
+        {{ range .APs }}
+        <tr><td>{{ .Name }}</td><td><code>{{ .Mac }}</code></td><td class="r">{{ dbm .LastRSSI 0 }}</td><td class="r">{{ dbm .EWMARSSI 1 }}</td><td class="r">{{ dbm .EffectiveRSSI 1 }}</td><td class="r">{{ .Age }}</td><td>{{ if .InPresence }}Yes{{ else }}No{{ end }}</td></tr>
+        {{ end }}
+      </tbody>
+    </table></div>
+  </details>
+  {{ else }}
+  <p class="empty">{{ .Empty }}</p>
+  {{ end }}
+</article>
+{{ end }}
+{{ else }}
+<p class="muted">No beacons tracked. Track one from <a href="/admin/devices">Beacons</a>.</p>
+{{ end }}
+
+<div class="card">
+  <h2>Bridge</h2>
+  <dl class="facts">
+    {{ with .Ingest }}<div><dt>Last ingest POST</dt><dd>{{ .SinceLastPOST }}</dd></div>{{ end }}
+    {{ if .MQTT.Known }}
+    <div><dt>MQTT</dt><dd>{{ if .MQTT.Connected }}connected{{ else }}<span class="bad">disconnected</span>{{ end }}</dd></div>
+    <div><dt>MQTT queue</dt><dd>{{ .MQTT.QueueDepth }} of {{ .MQTT.QueueCapacity }}</dd></div>
+    <div><dt>Published</dt><dd>{{ .MQTT.PublishOK }}</dd></div>
+    <div><dt>Publish errors</dt><dd>{{ .MQTT.PublishErr }}</dd></div>
+    <div><dt>Dropped</dt><dd>{{ .MQTT.Dropped }}</dd></div>
+    {{ end }}
+    {{ if .Heartbeat.Known }}
+    <div><dt>Gateways online</dt><dd>{{ if .Heartbeat.Online }}{{ range $i, $g := .Heartbeat.Online }}{{ if $i }}, {{ end }}{{ $g }}{{ end }}{{ else }}none{{ end }}</dd></div>
+    {{ if .Heartbeat.Offline }}<div><dt>Gateways offline</dt><dd class="bad">{{ range $i, $g := .Heartbeat.Offline }}{{ if $i }}, {{ end }}{{ $g }}{{ end }}</dd></div>{{ end }}
+    {{ end }}
+    <div><dt>Build</dt><dd><code>{{ .Chrome.Commit }}</code></dd></div>
+  </dl>
+</div>
+</main>
+{{- end }}

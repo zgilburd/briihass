@@ -1,70 +1,56 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>briihass — packets</title>
-<link rel="stylesheet" href="/admin-static/style.css">
+{{ template "head" . }}
 </head>
 <body>
-<header>
-  <h1>briihass <span class="muted">packets — {{ if .BeaconName }}{{ .BeaconName }}{{ else }}{{ .Kind }}.{{ .Key }}{{ end }}</span></h1>
-  {{ template "nav" "devices" }}
-</header>
+{{ template "top" . }}
+<main>
+<p class="crumbs"><a href="/admin/devices">Beacons</a> / {{ if .BeaconName }}{{ .BeaconName }}{{ else }}{{ .Key }}{{ end }} / Packets</p>
+<div class="pagehead"><h1>Packets from {{ if .BeaconName }}{{ .BeaconName }}{{ else }}{{ .Kind }} {{ .Key }}{{ end }}</h1></div>
+<p class="lede"><span class="kind">{{ .Kind }}</span> <code>{{ .Key }}</code>.
+  {{ if .BeaconName }}Tracked as <b>{{ .BeaconName }}</b>.{{ else }}Not tracked.{{ end }}
+  {{ with .Observations }}Showing the {{ len . }} most recent sighting{{ if ne (len .) 1 }}s{{ end }}.{{ end }}</p>
 
 {{ if .Error }}<section class="errors"><p>{{ .Error }}</p></section>{{ end }}
 
-<section>
-  <p class="muted small">
-    kind <code>{{ .Kind }}</code> &middot; key <code>{{ .Key }}</code>
-    {{ if .BeaconName }} &middot; tracked as <strong>{{ .BeaconName }}</strong>{{ else }} &middot; observed-only{{ end }}
-  </p>
-</section>
-
 {{ range .Observations }}
 <article class="packet">
-  <h3>{{ fmtTime .ObservedAt }} <span class="muted small">id #{{ .ID }}</span></h3>
-  <p>
-    AP <code>{{ .APMac }}</code>{{ if .APName }} <span class="muted small">({{ .APName }})</span>{{ end }}
-    &middot; RSSI <strong>{{ .RSSI }}</strong>
-    {{ if .TxPower }} &middot; TX <strong>{{ .TxPower }}</strong>{{ end }}
-    {{ if .Battery }} &middot; battery <strong>{{ .Battery }}</strong>{{ end }}
-    {{ if .Temp }} &middot; temp <strong>{{ .Temp }}</strong>{{ end }}
-    {{ if .LocalName }} &middot; name <strong>{{ .LocalName }}</strong>{{ end }}
-    {{ if .RawPostID }} &middot; <a href="/admin/posts/{{ printf "%d" (deref64 .RawPostID) }}">envelope #{{ printf "%d" (deref64 .RawPostID) }}</a>{{ end }}
-  </p>
-  {{ if .Identity }}
-  <p>Decoded identity: <code>{{ .Identity }}</code></p>
+  <h3 class="num">{{ fmtTime .ObservedAt }}
+    <span class="muted packet-meta">heard by {{ if .APName }}{{ .APName }}{{ else }}<code>{{ .APMac }}</code>{{ end }} at {{ .RSSI }} dBm{{ if .RawPostID }}, <a href="/admin/posts/{{ printf "%d" (deref64 .RawPostID) }}">POST body #{{ printf "%d" (deref64 .RawPostID) }}</a>{{ end }} · sighting #{{ .ID }}</span></h3>
+  {{ if or .TxPower .Battery .Temp .LocalName .Identity }}
+  <dl class="facts">
+    {{ if .Identity }}<div><dt>Decoded identity</dt><dd><code>{{ .Identity }}</code></dd></div>{{ end }}
+    {{ if .TxPower }}<div><dt>TX power</dt><dd>{{ .TxPower }}</dd></div>{{ end }}
+    {{ if .Battery }}<div><dt>Battery</dt><dd>{{ .Battery }}</dd></div>{{ end }}
+    {{ if .Temp }}<div><dt>Temperature</dt><dd>{{ .Temp }}</dd></div>{{ end }}
+    {{ if .LocalName }}<div><dt>Name</dt><dd>{{ .LocalName }}</dd></div>{{ end }}
+  </dl>
   {{ end }}
-  {{ if .RawHex }}
-  <p class="muted small">Raw hex:</p>
+  {{ if .Segments }}
+  <div class="hex" role="group" aria-label="Advert bytes">{{ range .Segments }}<span{{ if .Class }} class="{{ .Class }}"{{ end }}>{{ .Hex }}</span>{{ end }}</div>
+  {{ else if .RawHex }}
   <pre class="hex">{{ .RawHex }}</pre>
-  {{ else }}
-  <p class="muted small">{{ .TLVNotice }}</p>
   {{ end }}
   {{ if .TLV }}
-  <table>
-    <thead><tr><th class="num">offset</th><th class="num">type</th><th class="num">len</th><th>label</th><th>value (hex)</th></tr></thead>
+  <div class="tablewrap"><table>
+    <thead><tr><th>Structure</th><th class="num">Offset</th><th class="num">Length</th><th>Value</th></tr></thead>
     <tbody>
       {{ range .TLV }}
       <tr>
+        <td><i class="sw {{ .Class }}"></i>{{ .Label }} <code>0x{{ printf "%02X" .Type }}</code></td>
         <td class="num">{{ .Offset }}</td>
-        <td class="num"><code>0x{{ printf "%02X" .Type }}</code></td>
         <td class="num">{{ .Length }}</td>
-        <td>{{ .Label }}</td>
-        <td><code>{{ printf "%X" .Value }}</code></td>
+        <td class="keycell"><code>{{ printf "%X" .Value }}</code></td>
       </tr>
       {{ end }}
     </tbody>
-  </table>
+  </table></div>
   {{ end }}
   {{ if .TLVNotice }}<p class="muted small">{{ .TLVNotice }}</p>{{ end }}
 </article>
 {{ else }}
-<p class="muted">No observations recorded yet for this device.</p>
+<p class="muted">No sightings recorded yet for this beacon.</p>
 {{ end }}
 
-<footer>
-  <p class="muted small">briihass commit <code>{{ .Commit }}</code></p>
-</footer>
+</main>
+{{ template "foot" . }}
 </body>
 </html>

@@ -55,13 +55,37 @@ defaults:
   # never to not_home -> zone.
   confirm_count: 2
 
-# Per-beacon overrides, keyed by the `name` field from briihass.yaml.
-# An empty entry ({}) means "use defaults". Any field not specified
-# also inherits the default. Beacons listed in briihass.yaml but
-# absent here just use defaults.
+  # --- Ingest outage handling (GLOBAL only; no per-beacon override) ---
+
+  # What every tracker reports once /ingest has been silent for
+  # BRIIHASS_INGEST_STALE_AFTER (default 30 s):
+  #   away        (default) tracker not_home, devices stay available;
+  #               recovery fires real not_home -> home edges.
+  #   unknown     tracker reset payload (state "unknown"), devices
+  #               available. Arrival automations need
+  #               `not_from: [unknown]`.
+  #   unavailable briihass/bridge/ingest_availability goes offline, so
+  #               every beacon device reads "unavailable". Automations
+  #               need `not_from: [unavailable, unknown]`.
+  #   hold        nothing changes in HA; only the bridge "Ingest OK"
+  #               binary_sensor goes off.
+  outage_presence_state: away
+
+  # Seconds after ingest recovers (and after a new pod's first /ingest
+  # POST) during which outage-held beacons wait for a fresh sighting
+  # before being forced not_home. Must exceed the slowest AP's POST
+  # interval. In [0, 600]; 0 resolves unsighted beacons as soon as the
+  # recovering POST is processed.
+  restore_catchup_s: 5
+
+# Per-beacon overrides, keyed by the beacon's tracked name (set when it
+# is promoted on /admin/devices). An empty entry ({}) means "use
+# defaults". Any field not specified also inherits the default. Tracked
+# beacons absent here just use defaults.
 #
-# A beacon name listed here that does NOT exist in briihass.yaml is
-# an error (the bridge refuses to start).
+# A name listed here that matches no tracked beacon is logged as an
+# inert "orphan" override at startup (it takes effect once a beacon
+# with that name is promoted).
 beacons:
   example_tag_1: {}
   example_tag_2:

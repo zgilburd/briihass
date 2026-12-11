@@ -1,11 +1,14 @@
 package admin
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+
+	"briihass/internal/store"
 )
 
 // newZonesServer wires the minimum surface needed to exercise zones.
@@ -100,6 +103,94 @@ func TestZones_DeleteRebuildsTopology(t *testing.T) {
 	}
 	if len(zones.zones) != 0 {
 		t.Errorf("zone not deleted: %+v", zones.zones)
+	}
+}
+
+func TestZones_RenderShowsKnownAndObservedAPRows(t *testing.T) {
+	zones := &fakeZonesStore{
+		zones: []store.Zone{mustZone("aa:bb:cc:dd:ee:01", "zone_a", "AP-1")},
+		aps: map[string]string{
+			"aa:bb:cc:dd:ee:01": "AP-1-observed",
+			"aa:bb:cc:dd:ee:02": "AP-2",
+		},
+	}
+	s := newZonesServer(t, &fakeDevicesStore{}, zones, &fakeEngine{})
+
+	req := withAuth(httptest.NewRequest(http.MethodGet, "/admin/zones", nil))
+	rr := httptest.NewRecorder()
+	s.Routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status: %d body=%s", rr.Code, rr.Body.String())
+	}
+	body := rr.Body.String()
+	for _, want := range []string{
+		"aa:bb:cc:dd:ee:01",
+		"zone_a",
+		"AP-1",
+		"aa:bb:cc:dd:ee:02",
+		"AP-2",
+		`<span class="state held">Ignored</span>`, // AP-2 has no area
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("zones page missing %q: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "AP-1-observed") {
+		t.Fatalf("known zone AP name should win over observed name: %s", body)
+	}
+}
+
+// TestZones_RenderKnownAPWithoutNameBackfillsObserved is the inverse of the
+// above: a known zone whose stored APName is empty should adopt the observed
+// name from the rollup (zones.go merge: row.APName == "" -> backfill). This
+// is the actual purpose of decorating known APs with observed names.
+func TestZones_RenderKnownAPWithoutNameBackfillsObserved(t *testing.T) {
+	zones := &fakeZonesStore{
+		zones: []store.Zone{mustZone("aa:bb:cc:dd:ee:01", "zone_a", "")},
+		aps: map[string]string{
+			"aa:bb:cc:dd:ee:01": "observed-garage",
+		},
+	}
+	s := newZonesServer(t, &fakeDevicesStore{}, zones, &fakeEngine{})
+
+	req := withAuth(httptest.NewRequest(http.MethodGet, "/admin/zones", nil))
+	rr := httptest.NewRecorder()
+	s.Routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status: %d body=%s", rr.Code, rr.Body.String())
+	}
+	if body := rr.Body.String(); !strings.Contains(body, "observed-garage") {
+		t.Fatalf("known AP with empty name should backfill observed name: %s", body)
+	}
+}
+
+// TestZones_RenderDegradesWhenObservedAPsErrors pins the graceful-degradation
+// contract that pairs with the swallowed rollup write: if ListAPsSince errors
+// (stale/wedged rollup), the page must still render known zone rows and surface
+// the lookup failure in the error banner — never blank the zones page.
+func TestZones_RenderDegradesWhenObservedAPsErrors(t *testing.T) {
+	zones := &fakeZonesStore{
+		zones:  []store.Zone{mustZone("aa:bb:cc:dd:ee:01", "zone_a", "AP-1")},
+		apsErr: errors.New("rollup query boom"),
+	}
+	s := newZonesServer(t, &fakeDevicesStore{}, zones, &fakeEngine{})
+
+	req := withAuth(httptest.NewRequest(http.MethodGet, "/admin/zones", nil))
+	rr := httptest.NewRecorder()
+	s.Routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status: %d body=%s", rr.Code, rr.Body.String())
+	}
+	body := rr.Body.String()
+	for _, want := range []string{
+		"aa:bb:cc:dd:ee:01", // known zone row still rendered
+		"zone_a",
+		"AP-1",
+		"observed APs lookup failed", // error banner surfaces the failure
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("degraded zones page missing %q: %s", want, body)
+		}
 	}
 }
 

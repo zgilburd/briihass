@@ -35,7 +35,7 @@ func TestNewAPMAC_Invalid(t *testing.T) {
 	cases := []string{
 		"",
 		"   ",
-		"not_a_mac",
+		"garage",
 		"aa:bb:cc:dd:ee",          // 5 bytes
 		"aa:bb:cc:dd:ee:ff:00",    // 7 bytes
 		"aa:bb:cc:dd:ee:ff:00:11", // EUI-64
@@ -67,10 +67,10 @@ func TestAPMAC_ZeroValue(t *testing.T) {
 func TestMustNewAPMAC_PanicsOnInvalid(t *testing.T) {
 	defer func() {
 		if r := recover(); r == nil {
-			t.Error("MustNewAPMAC(\"not_a_mac\") did not panic")
+			t.Error("MustNewAPMAC(\"garage\") did not panic")
 		}
 	}()
-	_ = MustNewAPMAC("not_a_mac")
+	_ = MustNewAPMAC("garage")
 }
 
 func TestNewAPMAC_DashFormCanonicalizesToColon(t *testing.T) {

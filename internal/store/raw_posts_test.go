@@ -12,7 +12,7 @@ func TestRawPost_InsertGet(t *testing.T) {
 	ctx := context.Background()
 	id, err := s.InsertRawPost(ctx, RawPost{
 		Endpoint:        "/ingest",
-		RemoteAddr:      "10.0.0.1",
+		RemoteAddr:      "192.0.2.10",
 		ContentEncoding: EncodingGzip,
 		Body:            []byte{0x1f, 0x8b, 0x08, 0x00}, // gzip magic + minimal header
 		BodySHA256:      "deadbeef",
@@ -24,7 +24,7 @@ func TestRawPost_InsertGet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRawPost: %v", err)
 	}
-	if got.Endpoint != "/ingest" || got.RemoteAddr != "10.0.0.1" || string(got.Body) != string([]byte{0x1f, 0x8b, 0x08, 0x00}) {
+	if got.Endpoint != "/ingest" || got.RemoteAddr != "192.0.2.10" || string(got.Body) != string([]byte{0x1f, 0x8b, 0x08, 0x00}) {
 		t.Errorf("GetRawPost: %+v", got)
 	}
 	if _, err := s.GetRawPost(ctx, id+999); !errors.Is(err, ErrNotFound) {
@@ -43,7 +43,7 @@ func TestRawPost_PruneOlderThan(t *testing.T) {
 	// InsertRawPost uses now() in the SQL, so we backdate one row
 	// directly to simulate a stale envelope.
 	oldID, err := s.InsertRawPost(ctx, RawPost{
-		Endpoint: "/ingest", RemoteAddr: "10.0.0.1",
+		Endpoint: "/ingest", RemoteAddr: "192.0.2.10",
 		ContentEncoding: EncodingIdentity, Body: []byte("old"), BodySHA256: "deadbeef",
 	})
 	if err != nil {
@@ -53,7 +53,7 @@ func TestRawPost_PruneOlderThan(t *testing.T) {
 		t.Fatalf("backdate old row: %v", err)
 	}
 	newID, err := s.InsertRawPost(ctx, RawPost{
-		Endpoint: "/ingest", RemoteAddr: "10.0.0.1",
+		Endpoint: "/ingest", RemoteAddr: "192.0.2.10",
 		ContentEncoding: EncodingIdentity, Body: []byte("new"), BodySHA256: "cafebabe",
 	})
 	if err != nil {

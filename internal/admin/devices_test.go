@@ -52,13 +52,21 @@ type fakeDevicesStore struct {
 	listObsErr     error
 }
 
-func (f *fakeDevicesStore) ListDevicesSince(_ context.Context, _ time.Time) ([]store.DeviceSummary, error) {
+func (f *fakeDevicesStore) ListDevicesSince(_ context.Context, since time.Time) ([]store.DeviceSummary, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.listDevicesErr != nil {
 		return nil, f.listDevicesErr
 	}
-	return append([]store.DeviceSummary(nil), f.devices...), nil
+	// Honour the window like the real query. Fixtures that leave
+	// LastSeen zero predate this and are always "in the window".
+	var out []store.DeviceSummary
+	for _, d := range f.devices {
+		if d.LastSeen.IsZero() || !d.LastSeen.Before(since) {
+			out = append(out, d)
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeDevicesStore) ListObservationsForDevice(_ context.Context, _, _ string, _ int) ([]store.Observation, error) {
@@ -276,7 +284,7 @@ func TestDevices_PromoteAndDemoteRoundTrip(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("GET /admin/devices: %d, body=%s", rr.Code, rr.Body.String())
 	}
-	if !strings.Contains(rr.Body.String(), "Observed only") {
+	if !strings.Contains(rr.Body.String(), "Heard nearby, not tracked") {
 		t.Errorf("response missing Observed-only section")
 	}
 
@@ -647,6 +655,17 @@ func TestDevices_PacketsRendersTLVWalk(t *testing.T) {
 	body := rr.Body.String()
 	if !strings.Contains(body, "tag_test") {
 		t.Errorf("expected beacon name 'tag_test' in body; body=%q", body)
+	}
+	// Bytes are coloured per AD structure and matched to the decoded rows.
+	for _, want := range []string{
+		`<span class="seg-a">02 01 06</span><span class="seg-b">1A FF 4C 00 02 15 FD A5`,
+		`<i class="sw seg-b"></i>`,
+		`<p class="crumbs"><a href="/admin/devices">Beacons</a> / tag_test / Packets</p>`,
+		"heard by AP-Test at -70 dBm",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("packets page missing %q", want)
+		}
 	}
 	if !strings.Contains(body, "AP-Test") {
 		t.Errorf("expected AP name in body; body=%q", body)

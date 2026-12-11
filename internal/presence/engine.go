@@ -53,7 +53,72 @@ type Engine struct {
 	// Logger is used for the internal drop-Warn. Defaults to slog.Default
 	// if unset; not exported to keep the API surface stable for now.
 	Logger *slog.Logger
+
+	// Ingest-silence freeze. lastIngestAt is the engine-clock
+	// time of the most recent /ingest POST (NoteIngest), seeded to boot
+	// time. While the bridge has heard nothing for longer than
+	// freezeAfter, Tick does not run: no decay-driven departures can be
+	// published off a broken ingest path. When ingest resumes, every
+	// decay/sticky clock is shifted forward by the silence so the engine
+	// resumes exactly where it stopped instead of mass-departing. 0
+	// disables the freeze.
+	lastIngestAt time.Time
+	freezeAfter  time.Duration
+	// ingestSeen is set by the first NoteIngest of this process, so the
+	// admin UI can tell "silent since the last POST" from "no POST yet".
+	ingestSeen bool
+
+	// Whole-bridge ingest OUTAGE + restoration catch-up (ADR-0006
+	// "outage presence state" addendum). outageAfter is the stale
+	// threshold (the watchdog reads outageActive, so this is the only
+	// timer); once ingest has been silent that long,
+	// Tick enters the outage: every beacon is marked outageHeld and
+	// published per tun.Defaults.OutagePresenceState. The first POST after
+	// that starts the catch-up window (restore_catchup_s): a beacon
+	// sighted inside it publishes its true state immediately; when it
+	// ends, every beacon still unsighted is forced to not_home. 0 disables
+	// outage handling entirely (gaps of any length keep the #32
+	// freeze/resume behavior).
+	outageAfter   time.Duration
+	outageActive  bool
+	catchupActive bool
+	catchupStart  time.Time
+	// catchupArmed is set once the POST that ended the outage has been
+	// fully submitted (NoteIngestDone), so a catch-up window of 0 cannot
+	// expire between that POST's NoteIngest and its own sightings.
+	catchupArmed bool
+
+	// Startup catch-up (restore_catchup_s, at process start). While
+	// startupHold is set, emit drops events for beacons not sighted since
+	// boot, so a fresh pod only publishes what it has actually ingested;
+	// the previous pod's retained state stays in place for the rest.
+	// StartIngestClock arms it (startupArmedAt); the window itself starts
+	// at the first /ingest POST after that (startupStart), because the
+	// listener binds before the pod is Ready and gets traffic. Tick closes
+	// it restore_catchup_s later, publishing every still-unsighted
+	// beacon's current view. If no POST ever arrives it closes when the
+	// stale outage begins (the outage state is then what HA must see), or
+	// StartupFirstIngestMax after arming when outage handling is off.
+	startupHold    bool
+	startupArmedAt time.Time
+	startupStart   time.Time
+
+	// emitSeq counts emit calls (under mu); used to detect "did this
+	// recompute publish anything".
+	emitSeq uint64
 }
+
+// catchupArmGrace bounds how long an un-armed catch-up window (a POST
+// whose NoteIngestDone never ran) can outlive restore_catchup_s.
+const catchupArmGrace = 10 * time.Second
+
+// DefaultIngestFreezeAfter is the production value main passes to
+// SetIngestFreezeAfter: how long the engine tolerates total ingest
+// silence before freezing. /ingest normally arrives at ~1–2 POSTs/s (the
+// BLE Scan plugin forwards every advert, tracked or not), so a 5 s gap
+// already means the input is broken, and it is well under any sane
+// t_away_max_s so no false departure slips out before the freeze.
+const DefaultIngestFreezeAfter = 5 * time.Second
 
 // dropLogMinInterval is the minimum gap between internal drop-Warn
 // log entries. Set high enough that a stalled downstream cannot flood
@@ -72,6 +137,12 @@ func NewEngine(top *config.Topology, tun *config.Tunables, clk clock.Clock, out 
 		out:      out,
 		beacons:  make(map[BeaconKey]*beaconState, len(tracked)),
 		resolved: make(map[string]config.Resolved, len(tracked)),
+		// Boot counts as "just heard from ingest": a fresh pod gets one
+		// freeze window to receive its first POST before Tick pauses.
+		// The freeze itself is off until SetIngestFreezeAfter (main wires
+		// it, normally to DefaultIngestFreezeAfter) so callers that never
+		// call NoteIngest keep the pure decay model.
+		lastIngestAt: clk.Now(),
 	}
 	for _, b := range tracked {
 		id := b.ID()
@@ -96,10 +167,406 @@ func (e *Engine) Submit(s Sighting) {
 // Tick runs the fade-out / sticky-expiry checks. Run() calls this on
 // a periodic schedule; callers can also drive it manually (admin UI
 // "force recompute" button, tests).
+//
+// While ingest is silent (see NoteIngest) Tick is a no-op: departures are
+// frozen so a broken ingest path cannot publish not_home.
 func (e *Engine) Tick() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.recomputeAll(e.clk.Now(), "")
+	now := e.clk.Now()
+	if !e.outageActive && e.outageAfter > 0 && now.Sub(e.lastIngestAt) > e.outageAfter {
+		e.enterOutageLocked(now)
+	}
+	// After outage entry, so a window closing in the same Tick releases the
+	// outage view rather than the restored zone followed by the outage view.
+	e.maybeEndStartupCatchupLocked(now)
+	if e.ingestFrozenLocked(now) {
+		return
+	}
+	e.maybeEndCatchupLocked(now)
+	e.recomputeAll(now, "")
+}
+
+// SetIngestOutageAfter enables whole-bridge outage handling with stale
+// threshold d (main passes BRIIHASS_INGEST_STALE_AFTER). The engine is the
+// single source of truth for staleness: main's watchdog reports
+// OutageStatus as HA's "Ingest OK" sensor rather than timing ingest
+// itself, so the two can't disagree (audit #6); d <= 0
+// disables it (the NewEngine default). Call before Run.
+func (e *Engine) SetIngestOutageAfter(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if d < 0 {
+		d = 0
+	}
+	e.outageAfter = d
+}
+
+// outageMode is the current global outage mode (live: read on every use,
+// so an admin change applies to the next emit).
+func (e *Engine) outageModeLocked() config.OutagePresenceState {
+	return e.tun.Defaults.OutagePresenceState.Effective()
+}
+
+// enterOutageLocked marks every beacon outage-held and publishes its
+// outage representation (nothing in hold mode). Re-entering from an
+// unfinished catch-up window re-holds the beacons already sighted.
+func (e *Engine) enterOutageLocked(now time.Time) {
+	e.outageActive = true
+	e.catchupActive = false
+	mode := e.outageModeLocked()
+	e.logger().Warn("ingest outage: holding presence", "mode", mode, "silent_for", now.Sub(e.lastIngestAt))
+	for _, bs := range e.beacons {
+		if bs.outageHeld && bs.outageRFReset {
+			// Re-stale mid-catch-up for a beacon re-sighted but not yet
+			// resolved: its pre-outage zone survives only in frozenZone.
+			// Put it back before clearing the flag, or hold mode (and the
+			// persisted snapshot, in every mode) would fall through to the
+			// wiped currentZone and publish a false not_home.
+			bs.currentZone, bs.currentAP = bs.frozenZone, bs.frozenAP
+		}
+		bs.outageHeld = true
+		bs.outageRFReset = false
+		if mode != config.OutageHold {
+			e.emit(e.outageEventLocked(bs, now))
+		}
+	}
+}
+
+// maybeEndCatchupLocked closes the restoration catch-up window once
+// restore_catchup_s has elapsed since recovery (and the recovering POST
+// was fully processed): every beacon still unsighted is forced to
+// not_home directly, rather than resuming its frozen pre-outage zone and
+// decaying later (which would flap unknown -> home -> not_home in HA for
+// a car that left during the outage).
+//
+// Never closes while ingest is frozen: forcing not_home off a silent
+// ingest path is exactly what the freeze exists to prevent. The frozen
+// part of a gap is also excluded from the window (shiftClocksLocked moves
+// catchupStart).
+func (e *Engine) maybeEndCatchupLocked(now time.Time) {
+	if !e.catchupActive || e.ingestFrozenLocked(now) {
+		return
+	}
+	window := time.Duration(e.tun.Defaults.RestoreCatchupS) * time.Second
+	elapsed := now.Sub(e.catchupStart)
+	if elapsed < window || (!e.catchupArmed && elapsed < window+catchupArmGrace) {
+		return
+	}
+	e.catchupActive = false
+	forced := 0
+	for _, bs := range e.beacons {
+		if !bs.outageHeld {
+			continue
+		}
+		bs.outageHeld = false
+		bs.outageRFReset = false
+		bs.resetRF()
+		e.emit(e.stateEventLocked(bs, now))
+		forced++
+	}
+	e.logger().Info("ingest catch-up window closed", "forced_not_home", forced, "window", window)
+}
+
+// outageEventLocked is the outage representation of bs under the current
+// mode. Callers skip hold mode (which publishes the live state).
+func (e *Engine) outageEventLocked(bs *beaconState, now time.Time) PresenceEvent {
+	view := OutageUnknown
+	if e.outageModeLocked() == config.OutageAway {
+		view = OutageAway
+	}
+	return PresenceEvent{
+		Beacon: bs.id, BeaconName: bs.name, State: NotHome, EmittedAt: now,
+		BatteryMV: bs.lastBatteryMV, TemperatureC: bs.lastTemperatureC,
+		Outage: view,
+	}
+}
+
+// publishViewLocked is the event that currently represents bs in HA:
+// its outage representation while held (except hold mode), otherwise
+// its live state.
+func (e *Engine) publishViewLocked(bs *beaconState, now time.Time) PresenceEvent {
+	if bs.outageHeld && e.outageModeLocked() != config.OutageHold {
+		return e.outageEventLocked(bs, now)
+	}
+	if bs.outageHeld && bs.outageRFReset {
+		// Hold mode, re-sighted but not yet resolved: keep the frozen zone.
+		st := NotHome
+		if bs.frozenZone != "" {
+			st = ids.PresenceState(bs.frozenZone)
+		}
+		return PresenceEvent{
+			Beacon: bs.id, BeaconName: bs.name, State: st, EmittedAt: now,
+			BatteryMV: bs.lastBatteryMV, TemperatureC: bs.lastTemperatureC,
+		}
+	}
+	return e.stateEventLocked(bs, now)
+}
+
+// NoteIngestDone marks the end of one /ingest POST (after all its
+// sightings were submitted). It arms a pending catch-up window so a
+// restore_catchup_s of 0 closes it only after the recovering POST's own
+// sightings had their chance to publish. Safe to call for every POST.
+func (e *Engine) NoteIngestDone() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.catchupActive {
+		return
+	}
+	e.catchupArmed = true
+	e.maybeEndCatchupLocked(e.clk.Now())
+}
+
+// OutageStatus reports whether a whole-bridge ingest outage is in
+// progress and whether the post-recovery catch-up window is open.
+func (e *Engine) OutageStatus() (outage, catchup bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.outageActive, e.catchupActive
+}
+
+// IngestHealth is a read-only view of the engine's ingest clock and
+// outage state, for the admin UI's health header and banners.
+type IngestHealth struct {
+	// SinceLastPOST is the engine-clock time since the last /ingest POST,
+	// or since StartIngestClock / boot when ReceivedSinceStart is false.
+	SinceLastPOST time.Duration
+	// ReceivedSinceStart: at least one /ingest POST arrived since this
+	// process started.
+	ReceivedSinceStart bool
+	// Frozen: departures are paused because ingest has been silent past
+	// the freeze threshold.
+	Frozen bool
+	// Outage: the whole-bridge stale outage is active (the outage state
+	// is being published).
+	Outage bool
+	// Catchup: the post-outage restoration catch-up window is open.
+	// CatchupLeft is the time left in it (0 once elapsed but still
+	// waiting for the recovering POST to finish, or while frozen).
+	Catchup     bool
+	CatchupLeft time.Duration
+	// StartupCatchup: the process-start catch-up window is open (only
+	// beacons sighted since boot publish). StartupLeft is the time left
+	// once the first POST has started the window; StartupWaiting is set
+	// while no POST has arrived yet.
+	StartupCatchup bool
+	StartupWaiting bool
+	StartupLeft    time.Duration
+	// CatchupWindow is the configured restore_catchup_s.
+	CatchupWindow time.Duration
+	// FreezeAfter / OutageAfter are the configured freeze and stale
+	// thresholds (0 = disabled).
+	FreezeAfter time.Duration
+	OutageAfter time.Duration
+}
+
+// IngestHealth reports the ingest clock and outage state. Read-only.
+func (e *Engine) IngestHealth() IngestHealth {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.clk.Now()
+	window := time.Duration(e.tun.Defaults.RestoreCatchupS) * time.Second
+	h := IngestHealth{
+		SinceLastPOST:      now.Sub(e.lastIngestAt),
+		ReceivedSinceStart: e.ingestSeen,
+		Frozen:             e.ingestFrozenLocked(now),
+		Outage:             e.outageActive,
+		Catchup:            e.catchupActive,
+		StartupCatchup:     e.startupHold,
+		CatchupWindow:      window,
+		FreezeAfter:        e.freezeAfter,
+		OutageAfter:        e.outageAfter,
+	}
+	if h.SinceLastPOST < 0 {
+		h.SinceLastPOST = 0
+	}
+	if e.catchupActive && !h.Frozen {
+		h.CatchupLeft = max(window-now.Sub(e.catchupStart), 0)
+	}
+	if e.startupHold {
+		if e.startupStart.IsZero() {
+			h.StartupWaiting = true
+		} else {
+			h.StartupLeft = max(window-now.Sub(e.startupStart), 0)
+		}
+	}
+	return h
+}
+
+func (e *Engine) logger() *slog.Logger {
+	if e.Logger != nil {
+		return e.Logger
+	}
+	return slog.Default()
+}
+
+// SetIngestFreezeAfter enables the ingest-silence freeze with threshold
+// d (normally DefaultIngestFreezeAfter); d <= 0 disables it (the
+// NewEngine default). Call before Run.
+func (e *Engine) SetIngestFreezeAfter(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if d < 0 {
+		d = 0
+	}
+	e.freezeAfter = d
+}
+
+// NoteIngest records that an /ingest POST arrived (tracked beacons or
+// not). Call once per POST, BEFORE submitting its sightings. If the
+// engine was frozen, every per-AP sighting clock and sticky-arrival clock
+// is shifted forward by the FROZEN part of the silence (gap minus
+// freezeAfter): Tick kept running for the first freezeAfter of the gap,
+// so that decay was real and must not be undone. Shifting the whole gap
+// would resurrect a beacon that genuinely departed inside the pre-freeze
+// window (a phantom arrival with no new sighting).
+//
+// Note the shift also moves the LastSightingTs the admin snapshot shows,
+// by the frozen duration.
+func (e *Engine) NoteIngest() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.clk.Now()
+	if e.ingestFrozenLocked(now) {
+		e.shiftClocksLocked(now.Sub(e.lastIngestAt) - e.freezeAfter)
+	}
+	if e.startupHold && !e.startupArmedAt.IsZero() && e.startupStart.IsZero() {
+		e.startupStart = now
+		e.logger().Info("startup catch-up window open (first ingest)",
+			"after_listener", now.Sub(e.startupArmedAt),
+			"window_s", e.tun.Defaults.RestoreCatchupS)
+	}
+	if e.outageActive {
+		// Recovery from a whole-bridge outage: open the catch-up window.
+		// Beacons stay outage-held until sighted (handleSighting) or the
+		// window closes (maybeEndCatchupLocked).
+		e.outageActive = false
+		e.catchupActive = true
+		e.catchupStart = now
+		e.catchupArmed = false
+		e.logger().Info("ingest recovered: catch-up window open",
+			"silent_for", now.Sub(e.lastIngestAt),
+			"window_s", e.tun.Defaults.RestoreCatchupS)
+	}
+	e.ingestSeen = true
+	e.lastIngestAt = now
+}
+
+// StartIngestClock re-seeds the ingest-silence reference to now without
+// shifting any clocks. Call immediately before the ingest listener binds:
+// boot time (Postgres load, RestoreState, MQTT connect) is not ingest
+// silence, and counting it would shift the restored sticky-arrival
+// clocks into the future on the first POST.
+func (e *Engine) StartIngestClock() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lastIngestAt = e.clk.Now()
+	if e.startupHold && e.startupArmedAt.IsZero() {
+		e.startupArmedAt = e.lastIngestAt
+	}
+}
+
+// StartupFirstIngestMax bounds how long the startup catch-up waits for
+// its first /ingest POST when whole-bridge outage handling is disabled
+// (SetIngestOutageAfter not called). With outage handling on, the wait
+// ends at the stale threshold instead. The publisher uses the same bound
+// for the startup telemetry hold.
+const StartupFirstIngestMax = 60 * time.Second
+
+// BeginStartupCatchup puts a freshly constructed engine in startup
+// catch-up: until restore_catchup_s after StartIngestClock, only beacons
+// sighted since boot publish. Call once, right after NewEngine and before
+// anything can emit (RestoreState, Run, the HA-birth RepublishAll). A
+// restore_catchup_s of 0 disables it. One-shot per process: nothing
+// re-enters it (MQTT reconnects and HA births publish normally once it
+// has closed).
+func (e *Engine) BeginStartupCatchup() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.tun.Defaults.RestoreCatchupS <= 0 {
+		return
+	}
+	e.startupHold = true
+}
+
+// StartupCatchupActive reports whether the startup catch-up window is
+// still open.
+func (e *Engine) StartupCatchupActive() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.startupHold
+}
+
+// maybeEndStartupCatchupLocked closes the startup window once
+// restore_catchup_s (read live, so an admin edit applies) has elapsed
+// since the first /ingest POST, publishing the current view of every
+// beacon that was held back. It closes early as soon as the engine is in
+// a whole-bridge outage (stale threshold reached, whether or not a POST
+// arrived first, or restored from a pre-restart outage). With no POST
+// and outage handling off, it closes after StartupFirstIngestMax.
+func (e *Engine) maybeEndStartupCatchupLocked(now time.Time) {
+	if !e.startupHold || e.startupArmedAt.IsZero() {
+		return
+	}
+	window := time.Duration(e.tun.Defaults.RestoreCatchupS) * time.Second
+	reason := "window elapsed"
+	switch {
+	case e.outageActive:
+		// Whole-bridge outage (stale threshold reached, before or after a
+		// first POST, or restored at boot): HA must get the outage state now.
+		reason = "outage"
+	case !e.startupStart.IsZero():
+		if now.Sub(e.startupStart) < window {
+			return
+		}
+	case e.outageAfter <= 0 && now.Sub(e.startupArmedAt) >= StartupFirstIngestMax:
+		reason = "no ingest; first-ingest wait exceeded"
+	default:
+		return
+	}
+	e.startupHold = false
+	released := 0
+	for _, bs := range e.beacons {
+		if bs.sightedSinceBoot {
+			continue // already publishing live
+		}
+		e.emit(e.publishViewLocked(bs, now))
+		released++
+	}
+	e.logger().Info("startup catch-up window closed", "released_unsighted", released, "window", window, "reason", reason)
+}
+
+// IngestFrozen reports whether departures are currently frozen because
+// ingest has been silent for longer than the freeze threshold.
+func (e *Engine) IngestFrozen() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.ingestFrozenLocked(e.clk.Now())
+}
+
+func (e *Engine) ingestFrozenLocked(now time.Time) bool {
+	return e.freezeAfter > 0 && now.Sub(e.lastIngestAt) > e.freezeAfter
+}
+
+// shiftClocksLocked moves every time-since-sighting / time-since-arrival
+// reference forward by d (the length of an ingest silence).
+func (e *Engine) shiftClocksLocked(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	if e.catchupActive {
+		e.catchupStart = e.catchupStart.Add(d)
+	}
+	for _, bs := range e.beacons {
+		if !bs.lastArrivalTs.IsZero() {
+			bs.lastArrivalTs = bs.lastArrivalTs.Add(d)
+		}
+		for _, ap := range bs.perAP {
+			if !ap.lastSightingTs.IsZero() {
+				ap.lastSightingTs = ap.lastSightingTs.Add(d)
+			}
+		}
+	}
 }
 
 // ApplyTunables swaps in a new tunables document and refreshes the
@@ -111,10 +578,24 @@ func (e *Engine) ApplyTunables(tun *config.Tunables) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	prevMode := e.outageModeLocked()
 	e.tun = tun
 	for _, bs := range e.beacons {
 		e.resolved[bs.name] = tun.ResolveFor(bs.name)
 	}
+	// Live mode change mid-outage / mid-catch-up: re-publish every held
+	// beacon in the new representation (hold mode restores the frozen
+	// live state). A changed restore_catchup_s is read live by
+	// maybeEndCatchupLocked.
+	if (e.outageActive || e.catchupActive) && e.outageModeLocked() != prevMode {
+		now := e.clk.Now()
+		for _, bs := range e.beacons {
+			if bs.outageHeld {
+				e.emit(e.publishViewLocked(bs, now))
+			}
+		}
+	}
+	e.maybeEndCatchupLocked(e.clk.Now())
 }
 
 // ApplyTopology swaps in a new allowlist + zone map. Called by the
@@ -123,7 +604,7 @@ func (e *Engine) ApplyTunables(tun *config.Tunables) {
 // (so a later re-promote starts clean). Existing beacon state is
 // preserved in place — the EWMA values, sticky-arrival timestamp, and
 // currently-published zone all remain so a topology refresh mid-arrival
-// doesn't flap not_home (ADR-0006 sticky-arrival regression scenario).
+// doesn't flap not_home (ADR-0006 garage-door regression scenario).
 //
 // Calling with nil is a no-op (defensive guard for paths that build
 // topology from store errors).
@@ -142,7 +623,13 @@ func (e *Engine) ApplyTopology(top *config.Topology) {
 		keep[id] = struct{}{}
 		keepNames[b.Name()] = struct{}{}
 		if _, ok := e.beacons[id]; !ok {
-			e.beacons[id] = newBeaconState(id, b.Name())
+			bs := newBeaconState(id, b.Name())
+			// Promoted mid-outage / mid-catch-up: it hasn't been sighted
+			// since ingest went stale either, so it is held like the rest
+			// (shows the outage state; forced not_home if unsighted when
+			// the window closes).
+			bs.outageHeld = e.outageActive || e.catchupActive
+			e.beacons[id] = bs
 		} else {
 			e.beacons[id].name = b.Name()
 		}
@@ -173,7 +660,7 @@ func (e *Engine) ApplyTopology(top *config.Topology) {
 	// construction.
 	now := e.clk.Now()
 	for _, bs := range e.beacons {
-		if bs.currentZone == "" {
+		if bs.currentZone == "" || bs.outageHeld {
 			continue
 		}
 		tun := e.resolved[bs.name]
@@ -208,39 +695,46 @@ func (e *Engine) RepublishAll() {
 	defer e.mu.Unlock()
 	now := e.clk.Now()
 	for _, bs := range e.beacons {
-		tun := e.resolved[bs.name]
-		sticky := bs.currentZone != "" &&
-			now.Sub(bs.lastArrivalTs) < time.Duration(tun.StickyAfterArrivalS)*time.Second
-		if bs.currentZone != "" {
-			if ap, ok := bs.perAP[bs.currentAP]; ok {
-				eff := effectiveRSSI(ap, now, tun)
-				e.emit(buildEvent(bs, ap, bs.currentAP, eff, 0, now, sticky))
-				continue
-			}
-			// Published zone but the backing AP state was evicted: re-assert
-			// the zone label without AP/RSSI detail rather than flip to
-			// not_home (which would be a false departure).
-			e.emit(PresenceEvent{
-				Beacon: bs.id, BeaconName: bs.name,
-				State: ids.PresenceState(bs.currentZone), StickyActive: sticky,
-				EmittedAt: now, BatteryMV: bs.lastBatteryMV, TemperatureC: bs.lastTemperatureC,
-			})
-			continue
+		e.emit(e.publishViewLocked(bs, now))
+	}
+}
+
+// stateEventLocked is bs's current LIVE state as an event, without
+// changing any state (RepublishAll's per-beacon body).
+func (e *Engine) stateEventLocked(bs *beaconState, now time.Time) PresenceEvent {
+	tun := e.resolved[bs.name]
+	sticky := bs.currentZone != "" &&
+		now.Sub(bs.lastArrivalTs) < time.Duration(tun.StickyAfterArrivalS)*time.Second
+	if bs.currentZone != "" {
+		if ap, ok := bs.perAP[bs.currentAP]; ok {
+			eff := effectiveRSSI(ap, now, tun)
+			return buildEvent(bs, ap, bs.currentAP, eff, 0, now, sticky)
 		}
-		e.emit(PresenceEvent{
-			Beacon: bs.id, BeaconName: bs.name, State: NotHome,
+		// Published zone but the backing AP state was evicted: re-assert
+		// the zone label without AP/RSSI detail rather than flip to
+		// not_home (which would be a false departure).
+		return PresenceEvent{
+			Beacon: bs.id, BeaconName: bs.name,
+			State: ids.PresenceState(bs.currentZone), StickyActive: sticky,
 			EmittedAt: now, BatteryMV: bs.lastBatteryMV, TemperatureC: bs.lastTemperatureC,
-		})
+		}
+	}
+	return PresenceEvent{
+		Beacon: bs.id, BeaconName: bs.name, State: NotHome,
+		EmittedAt: now, BatteryMV: bs.lastBatteryMV, TemperatureC: bs.lastTemperatureC,
 	}
 }
 
 // RestoreState rehydrates published zones from a persisted snapshot so a
 // fresh pod boots warm. For each snapshot whose beacon is still tracked
 // and whose zone is non-empty, it re-asserts the published zone + backing
-// AP. Snapshots for not_home beacons or beacons no longer on the
-// allowlist are ignored (a cold beacon is already not_home; a stale row
-// would re-create state for something we no longer track). Returns the
-// number of beacons restored.
+// AP. Snapshots for beacons no longer on the allowlist are ignored (a
+// stale row would re-create state for something we no longer track); a
+// not_home snapshot leaves the zone cold (it already is). Last known
+// telemetry (battery/temperature) is restored for EVERY tracked snapshot,
+// not_home included, so the first post-boot publish still declares the
+// HA voltage/temperature components instead of dropping them until the
+// next TLM frame. Returns the number of zones restored.
 //
 // The restart is treated as a FRESH arrival (lastArrivalTs = now), not the
 // persisted arrival time. A new pod's per-AP map starts empty, so the
@@ -259,9 +753,42 @@ func (e *Engine) RestoreState(snaps []BeaconSnapshot) int {
 	defer e.mu.Unlock()
 	now := e.clk.Now()
 	n := 0
+	persisted := make(map[BeaconKey]bool, len(snaps))
+	defer func() {
+		// Booting into a restored outage: a beacon with no persisted row
+		// (first tracked after the last flush) hasn't been sighted since
+		// ingest went stale either, so hold it like the rest.
+		if !e.outageActive {
+			return
+		}
+		for id, bs := range e.beacons {
+			if !persisted[id] {
+				bs.outageHeld = true
+			}
+		}
+	}()
 	for _, sn := range snaps {
 		bs, ok := e.beacons[sn.Beacon]
-		if !ok || sn.CurrentZone == "" {
+		if !ok {
+			continue
+		}
+		persisted[sn.Beacon] = true
+		if sn.BatteryMV != nil {
+			bs.lastBatteryMV = sn.BatteryMV
+		}
+		if sn.TemperatureC != nil {
+			bs.lastTemperatureC = sn.TemperatureC
+		}
+		if sn.OutageHeld {
+			// Persisted mid-outage: keep publishing the outage state, never
+			// the frozen pre-outage zone (which would be a false not_home ->
+			// home edge under away mode). The boot is treated as still in
+			// the outage, so the first POST opens the catch-up window that
+			// releases or force-departs it.
+			bs.outageHeld = true
+			e.outageActive = true
+		}
+		if sn.CurrentZone == "" {
 			continue
 		}
 		bs.currentZone = sn.CurrentZone
@@ -292,7 +819,15 @@ func (e *Engine) Snapshot() EngineSnapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.clk.Now()
-	out := EngineSnapshot{AsOf: now, Beacons: make([]BeaconSnapshot, 0, len(e.beacons))}
+	// While ingest is frozen Tick does not run and the decay/sticky clocks
+	// are shifted forward on recovery, so the engine's own view stops at
+	// the moment the freeze began. Evaluate there, not at now, or the
+	// snapshot shows decay the engine will never apply.
+	evalAt := now
+	if e.ingestFrozenLocked(now) {
+		evalAt = e.lastIngestAt.Add(e.freezeAfter)
+	}
+	out := EngineSnapshot{AsOf: now, EvalAt: evalAt, Beacons: make([]BeaconSnapshot, 0, len(e.beacons))}
 	for id, bs := range e.beacons {
 		tun := e.resolved[bs.name]
 		bsnap := BeaconSnapshot{
@@ -301,15 +836,23 @@ func (e *Engine) Snapshot() EngineSnapshot {
 			CurrentZone:  bs.currentZone,
 			CurrentAP:    bs.currentAP,
 			LastArrival:  bs.lastArrivalTs,
-			StickyActive: bs.currentZone != "" && now.Sub(bs.lastArrivalTs) < time.Duration(tun.StickyAfterArrivalS)*time.Second,
+			StickyActive: bs.currentZone != "" && evalAt.Sub(bs.lastArrivalTs) < time.Duration(tun.StickyAfterArrivalS)*time.Second,
 			BatteryMV:    bs.lastBatteryMV,
 			TemperatureC: bs.lastTemperatureC,
+			OutageHeld:   bs.outageHeld,
+		}
+		if bs.outageHeld && bs.outageRFReset {
+			// Persist / display the frozen pre-outage zone, not the
+			// in-progress rebuild (restart keeps hold mode's last state).
+			bsnap.CurrentZone, bsnap.CurrentAP = bs.frozenZone, bs.frozenAP
+			bsnap.StickyActive = false
 		}
 		for mac, ap := range bs.perAP {
-			eff := effectiveRSSI(ap, now, tun)
+			eff := effectiveRSSI(ap, evalAt, tun)
 			bsnap.APs = append(bsnap.APs, APSnapshot{
 				Mac:            mac,
 				Name:           ap.apName,
+				Zone:           e.top.Zone(mac),
 				LastRSSI:       ap.lastRSSI,
 				EWMARSSI:       ap.ewmaRSSI,
 				EffectiveRSSI:  eff,
@@ -325,7 +868,11 @@ func (e *Engine) Snapshot() EngineSnapshot {
 // EngineSnapshot is the read-only view of engine state exposed to the
 // admin UI. All times are wall clock from the engine's Clock.
 type EngineSnapshot struct {
-	AsOf    time.Time
+	AsOf time.Time
+	// EvalAt is when decay and the sticky window were evaluated: AsOf,
+	// except while ingest is frozen, when it is the moment the freeze
+	// began (the engine's clocks stop there).
+	EvalAt  time.Time
 	Beacons []BeaconSnapshot
 }
 
@@ -342,6 +889,11 @@ type BeaconSnapshot struct {
 	// Latest telemetry (nil when never reported).
 	BatteryMV    *int
 	TemperatureC *float64
+
+	// OutageHeld: HA is being shown the ingest-outage state for this beacon
+	// (not re-sighted as present since a stale outage). CurrentZone is then
+	// the frozen pre-outage zone, NOT what HA sees (except in hold mode).
+	OutageHeld bool
 }
 
 // APSnapshot is the per-(beacon, AP) slice — what an operator needs
@@ -349,6 +901,7 @@ type BeaconSnapshot struct {
 type APSnapshot struct {
 	Mac            string
 	Name           string
+	Zone           string // the AP's area label from the topology ("" = none)
 	LastRSSI       int
 	EWMARSSI       float64
 	EffectiveRSSI  float64
@@ -382,6 +935,30 @@ func (e *Engine) handleSighting(s Sighting, now time.Time) {
 			e.OnUnknownBeacon(s.Beacon, s.APMac)
 		}
 		return
+	}
+	bs.sightedSinceBoot = true
+
+	// Outage-held beacon (ingest went stale; catch-up window open). The
+	// first sighting discards the stale pre-outage RF state so the beacon
+	// rebuilds from post-recovery sightings only. It stays held — still
+	// showing the outage state — until those sightings resolve it PRESENT
+	// (an arrival in a mapped zone), which publishes its true state at
+	// once. A sighting that doesn't (below the presence floor, unmapped
+	// AP) publishes nothing: only the window closing forces not_home.
+	// Releasing it early as not_home would flap not_home -> home when a
+	// slower AP's POST lands a moment later (each POST is one gateway).
+	if bs.outageHeld {
+		if !bs.outageRFReset {
+			bs.frozenZone, bs.frozenAP = bs.currentZone, bs.currentAP
+			bs.resetRF()
+			bs.outageRFReset = true
+		}
+		defer func() {
+			if bs.currentZone != "" {
+				bs.outageHeld = false
+				bs.outageRFReset = false
+			}
+		}()
 	}
 
 	apKey := strings.ToLower(s.APMac)
@@ -420,6 +997,9 @@ func (e *Engine) handleSighting(s Sighting, now time.Time) {
 // (per ADR-0006: K is consecutive sightings, not consecutive ticks).
 func (e *Engine) recomputeAll(now time.Time, fromAP string) {
 	for _, bs := range e.beacons {
+		if bs.outageHeld {
+			continue // outage representation held until sighted or catch-up ends
+		}
 		e.recomputeOne(bs, now, fromAP)
 	}
 }
@@ -490,7 +1070,8 @@ func (e *Engine) recomputeOne(bs *beaconState, now time.Time, fromAP string) {
 		// Closest AP is in presence but missing from the zones map —
 		// the bridge can't publish a zone it can't name. Surface via
 		// OnUnknownAP so an operator sees the misconfiguration; without
-		// the hook this becomes a silent fade-out (arrival SLO breaker).
+		// the hook this becomes a silent fade-out (the garage-door SLO
+		// breaker).
 		if e.OnUnknownAP != nil {
 			e.OnUnknownAP(bs.id, bs.name, closestKey)
 		}
@@ -610,6 +1191,12 @@ func buildEvent(bs *beaconState, ap *apState, apKey string, eff, runnerUpDiff fl
 // Prometheus and are safe; this comment is the contract for future
 // additions.
 func (e *Engine) emit(ev PresenceEvent) {
+	if e.startupHold {
+		if bs, ok := e.beacons[ev.Beacon]; ok && !bs.sightedSinceBoot {
+			return // startup catch-up: keep the retained state for now
+		}
+	}
+	e.emitSeq++
 	if e.OnEventEmitted != nil {
 		e.OnEventEmitted(ev)
 	}
@@ -618,7 +1205,7 @@ func (e *Engine) emit(ev PresenceEvent) {
 	}
 	// Non-blocking send: if downstream is wedged we'd rather drop than
 	// stall the ingest path. The drop is recorded via OnEventDropped so
-	// /metrics surfaces "events vanishing on the arrival
+	// /metrics surfaces "events vanishing on the garage-door arrival
 	// edge" — the alternative was a silent loss with no log or counter.
 	//
 	// Also emits a rate-limited Warn from inside the engine so a caller

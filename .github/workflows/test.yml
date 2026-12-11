@@ -1,0 +1,88 @@
+name: Test
+
+# PR and main-branch checks: gofmt, go vet, go test -race (all packages,
+# including the Postgres store suite against a throwaway postgres:16), and
+# govulncheck.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+# One in-flight run per PR: a new push cancels the stale run. Runs on main
+# share a per-ref group and are never cancelled.
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # go test's own -timeout (6m) fires first and dumps goroutines.
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16.16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -h 127.0.0.1"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      TEST_POSTGRES_DSN: postgres://postgres:test@localhost:5432/postgres?sslmode=disable
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race (incl. Postgres store suite)
+        run: go test -race -count=1 -timeout 6m ./...
+
+      - name: Verify the store suite did not skip
+        # A DSN typo / unreachable DB would make every store test t.Skip
+        # and the job pass vacuously. Fail if any store test skipped.
+        run: |
+          out=$(go test -count=1 -v -run 'TestSaveLoadRoundtrip' ./internal/store/ 2>&1)
+          echo "$out" | tail -5
+          if echo "$out" | grep -q -- '--- SKIP'; then
+            echo "store tests skipped: TEST_POSTGRES_DSN not reachable"; exit 1
+          fi
+
+  govulncheck:
+    # Known-vulnerability scan of the module graph and the reachable call
+    # graph. Pinned version so a new govulncheck release can't change CI
+    # behaviour unannounced.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

@@ -173,11 +173,11 @@ func TestApplyTopology_ZoneLabelChangePropagates(t *testing.T) {
 		t.Fatalf("setup arrival: %+v", got)
 	}
 
-	// Operator renames zone_a -> entry via /admin/zones; admin
+	// Operator renames zone_a -> garage via /admin/zones; admin
 	// rebuilds the topology and calls ApplyTopology.
 	renamed, err := config.NewTopology(
 		map[string]string{
-			"aa:bb:cc:00:00:01": "entry",
+			"aa:bb:cc:00:00:01": "garage",
 			"aa:bb:cc:00:00:02": "zone_b",
 		},
 		twoZoneTopology().Beacons(),
@@ -191,8 +191,8 @@ func TestApplyTopology_ZoneLabelChangePropagates(t *testing.T) {
 	if len(evs) != 1 {
 		t.Fatalf("ApplyTopology synthetic emit: want 1 event, got %d: %+v", len(evs), evs)
 	}
-	if evs[0].State != "entry" {
-		t.Errorf("ApplyTopology emit State: want entry, got %q", evs[0].State)
+	if evs[0].State != "garage" {
+		t.Errorf("ApplyTopology emit State: want garage, got %q", evs[0].State)
 	}
 	if evs[0].APMac != "aa:bb:cc:00:00:01" {
 		t.Errorf("ApplyTopology emit APMac: want aa:bb:cc:00:00:01, got %q", evs[0].APMac)
@@ -409,10 +409,10 @@ func TestSameAPHigherRSSI_NoEvent(t *testing.T) {
 //  Sticky-arrival window scenarios
 // ============================================================
 
-func TestNoisyArrival_FaintThenFluctuating(t *testing.T) {
+func TestCarReturning_FaintThenFluctuating(t *testing.T) {
 	// Worked example 2 from ADR-0006. Beacon was not_home. Faint
 	// outdoor sighting at -92 arrives. Then ~12s of silence (signal
-	// gap as the beacon moves through multi-path). Then strong "kitchen"
+	// gap as the car moves through multi-path). Then strong "kitchen"
 	// (zone_b) sightings. Bridge should publish:
 	//   t=0  arrival to zone_a (outdoor)
 	//   t=12 transition to zone_b (still inside sticky)
@@ -444,7 +444,7 @@ func TestNoisyArrival_FaintThenFluctuating(t *testing.T) {
 	}
 }
 
-func TestBriefPassThrough_FalsePositive_OneArrivalOneDeparture(t *testing.T) {
+func TestDriveBy_FalsePositive_OneArrivalOneDeparture(t *testing.T) {
 	// Worked example 3 from ADR-0006. One faint sighting then
 	// silence. Exactly one arrival at t=0; exactly one not_home after
 	// sticky expires; no intermediate flap.
@@ -731,11 +731,11 @@ func TestApplyTopology_EvictsRemovedBeacon(t *testing.T) {
 // editing the topology (e.g. renaming a zone) does NOT wipe the EWMA
 // state, sticky-arrival timestamp, or currently-published zone of
 // beacons that remain on the allowlist. This locks the ADR-0006
-// sticky-arrival regression scenario: a topology save while the beacon is
-// mid-arrival must not flap it back to not_home.
+// garage-door regression scenario: a topology save while the car is
+// mid-arrival must not flap the beacon back to not_home.
 func TestApplyTopology_PreservesExistingBeaconState(t *testing.T) {
 	e, clk, _ := newEngine(t, twoZoneTopology(), baseTunables())
-	// Enter not_home -> zone arrival so lastArrivalTs and
+	// Drive into not_home -> zone arrival so lastArrivalTs and
 	// currentZone are populated, not just perAP/EWMA.
 	e.Submit(sighting(-70, "aa:bb:cc:00:00:01", "AP-A", clk.Now()))
 
@@ -769,7 +769,7 @@ func TestApplyTopology_PreservesExistingBeaconState(t *testing.T) {
 		t.Errorf("EWMA changed across ApplyTopology: before=%g after=%g", beforeEWMA, got)
 	}
 	if bs.currentZone != beforeZone {
-		t.Errorf("currentZone changed across ApplyTopology: before=%q after=%q (sticky-arrival regression: sticky window would lose its anchor)",
+		t.Errorf("currentZone changed across ApplyTopology: before=%q after=%q (garage-door regression — sticky window would lose its anchor)",
 			beforeZone, bs.currentZone)
 	}
 	if bs.currentAP != beforeAP {

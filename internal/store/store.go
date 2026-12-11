@@ -9,6 +9,7 @@
 //   - observations: per-event ingest rows, retention-bounded.
 //     Inserted via the buffered ObservationsWriter so the ingest hot
 //     path never blocks on a DB round trip.
+//   - observed_aps: compact AP last-seen rollup for /admin/zones.
 //   - raw_posts: optional captured /ingest and /heartbeat envelopes,
 //     retention-bounded.
 //   - settings: retention_days + capture toggles. The ingest hot path

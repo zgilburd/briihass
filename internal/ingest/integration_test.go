@@ -55,7 +55,47 @@ func startBroker(t *testing.T) (string, func()) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return addr, func() { _ = server.Close() }
+	return addr, func() { closeBrokerBounded(t, server) }
+}
+
+// closeBrokerBounded closes the in-process mochi broker but never hangs the
+// test binary. mochi v2.7.9 can deadlock in Server.Close when a client is
+// attaching concurrently (GetByListener holds clients.RLock and re-enters
+// Len() -> RLock while attachClient's Delete waits for the write lock).
+// Tests disconnect their paho clients before this runs; we then wait for
+// the broker-side teardown to settle, and the Close timeout is a backstop
+// so a stray client costs a log line, not a 10-minute test timeout.
+func closeBrokerBounded(t *testing.T, server *mochi.Server) {
+	t.Helper()
+	// Wait (bounded) for client teardown to finish first: the Delete that
+	// deadlocks against Close is a clean-session client's disconnect
+	// cleanup, which runs asynchronously after the paho side disconnects.
+	// Persistent-session clients are never Deleted, so they only need to
+	// be Closed.
+	drained := func() bool {
+		for _, cl := range server.Clients.GetAll() {
+			if cl.Net.Listener == mochi.LocalListener {
+				continue // the inline client
+			}
+			if cl.Properties.Clean || !cl.Closed() {
+				return false
+			}
+		}
+		return true
+	}
+	for deadline := time.Now().Add(2 * time.Second); !drained() && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = server.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Log("mochi broker Close did not return within 5s; abandoning it")
+	}
 }
 
 // recorder subscribes to the HA Discovery topic root and captures

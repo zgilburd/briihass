@@ -70,6 +70,41 @@ type PresenceEvent struct {
 	// sensors; does not influence presence.
 	BatteryMV    *int
 	TemperatureC *float64
+
+	// Outage is non-zero when this event is the OUTAGE representation of
+	// the beacon rather than its live state: ingest went stale and the
+	// beacon has not been sighted since recovery (see ADR-0006 "outage
+	// presence state"). State is NotHome and the AP/RSSI fields are empty;
+	// the publisher maps the view to the tracker/sensor payloads.
+	// BatteryMV/TemperatureC are still carried so the HA discovery config
+	// keeps declaring the voltage/temperature components, but the
+	// publisher must not render them as current values.
+	Outage OutageView
+}
+
+// OutageView is how an outage-held beacon is rendered to Home Assistant.
+type OutageView uint8
+
+const (
+	// OutageNone: a live event (the normal case).
+	OutageNone OutageView = iota
+	// OutageAway: tracker not_home, area not_home, numeric sensors unknown.
+	OutageAway
+	// OutageUnknown: tracker reset to unknown, every sensor unknown. Also
+	// used in "unavailable" mode, where the device availability masks it
+	// during the outage and it shows as unknown during catch-up.
+	OutageUnknown
+)
+
+// String is the label carried in the telemetry JSON "outage" field.
+func (v OutageView) String() string {
+	switch v {
+	case OutageAway:
+		return "away"
+	case OutageUnknown:
+		return "unknown"
+	}
+	return ""
 }
 
 // NotHome is the published state value indicating no AP has presence
@@ -109,6 +144,40 @@ type beaconState struct {
 	// to the publisher via PresenceEvent; never affects zone resolution.
 	lastBatteryMV    *int
 	lastTemperatureC *float64
+
+	// outageHeld is set for every tracked beacon when a whole-bridge
+	// ingest outage begins and cleared by the beacon's first sighting
+	// after recovery (or by the catch-up window expiring, which forces it
+	// to not_home). While set, the beacon is excluded from Tick recompute
+	// and is published as its outage representation (mode-dependent).
+	outageHeld bool
+	// outageRFReset records that this held beacon's pre-outage RF state was
+	// already discarded by its first post-recovery sighting, so later
+	// sightings inside the catch-up window accumulate normally.
+	outageRFReset bool
+	// frozenZone / frozenAP preserve the pre-outage published zone across
+	// that reset, so hold mode keeps showing it (and a restart persists it)
+	// until the beacon resolves or the window closes.
+	frozenZone string
+	frozenAP   string
+
+	// sightedSinceBoot is set by the first sighting this process
+	// handles. During the startup catch-up window (BeginStartupCatchup)
+	// only beacons with it set publish; the rest keep the previous pod's
+	// retained state until the window closes.
+	sightedSinceBoot bool
+}
+
+// resetRF drops every per-AP RSSI track and the published zone: the
+// pre-outage RF picture is stale after a whole-bridge outage, so the
+// beacon's state is rebuilt from post-recovery sightings only. Telemetry
+// (battery/temperature) is kept.
+func (bs *beaconState) resetRF() {
+	bs.perAP = make(map[string]*apState)
+	bs.currentZone = ""
+	bs.currentAP = ""
+	bs.candidateAP = ""
+	bs.candidateCount = 0
 }
 
 func newBeaconState(id BeaconKey, name string) *beaconState {

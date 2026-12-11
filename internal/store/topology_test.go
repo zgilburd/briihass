@@ -63,7 +63,7 @@ func TestZones_UpsertListDelete(t *testing.T) {
 	s := testPostgres(t)
 	ctx := context.Background()
 	mac := ids.MustNewAPMAC("aa:bb:cc:00:00:01")
-	if err := s.UpsertZone(ctx, NewZone(mac, ids.MustNewZoneLabel("zone_a"), "entry")); err != nil {
+	if err := s.UpsertZone(ctx, NewZone(mac, ids.MustNewZoneLabel("zone_a"), "garage")); err != nil {
 		t.Fatalf("UpsertZone: %v", err)
 	}
 	// Re-upsert: should overwrite label without dup.

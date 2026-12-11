@@ -34,11 +34,17 @@ type Registry struct {
 	MQTTPublishErrors prometheus.Counter
 	MQTTQueueDepth    prometheus.Gauge
 	MQTTDropped       prometheus.Counter
+	MQTTSkipped       prometheus.Counter
 	MQTTConnected     prometheus.Gauge
-	MQTTMarshalFailed *prometheus.CounterVec // labels: kind ("discovery"|"attributes")
+
+	IngestOK               prometheus.Gauge       // 1 fresh, 0 stale (watchdog)
+	IngestLastTimestamp    prometheus.Gauge       // unix seconds of last /ingest POST
+	HeartbeatLastTimestamp prometheus.Gauge       // unix seconds of last /heartbeat POST
+	MQTTMarshalFailed      *prometheus.CounterVec // labels: kind ("discovery"|"attributes")
 
 	EngineEventsDropped       prometheus.Counter
 	RawPostInsertErrors       prometheus.Counter
+	ObservedAPsRollupFailed   prometheus.Counter
 	ObservationsRowsDropped   prometheus.Counter
 	ObservationsSubmitDropped prometheus.Counter
 	RetentionSkipped          prometheus.Counter
@@ -119,7 +125,7 @@ func New() *Registry {
 
 		ArrivalLatencySeconds: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "briihass_arrival_latency_seconds",
-			Help:    "Time from a sighting's observed timestamp to the moment its arrival-edge MQTT publish was queued. Arrival SLO metric.",
+			Help:    "Time from a sighting's observed timestamp to the moment its arrival-edge MQTT publish was queued. Garage-door SLO metric.",
 			Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.2, 0.5, 1, 2, 5},
 		}),
 
@@ -143,9 +149,27 @@ func New() *Registry {
 			Help: "Events the MQTT publisher dropped because its queue was full (oldest-drop policy).",
 		}),
 
+		MQTTSkipped: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "briihass_mqtt_skipped_total",
+			Help: "Queued items the MQTT publisher skipped because the broker connection was down. Current state is re-asserted on reconnect; skipped removes are replayed.",
+		}),
+
 		MQTTConnected: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "briihass_mqtt_connected",
 			Help: "1 when the MQTT client reports connected, else 0.",
+		}),
+
+		IngestOK: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "briihass_ingest_ok",
+			Help: "1 when /ingest arrived within the watchdog stale threshold, else 0 (HA beacon devices unavailable).",
+		}),
+		IngestLastTimestamp: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "briihass_last_ingest_timestamp_seconds",
+			Help: "Unix time of the most recent well-formed /ingest POST.",
+		}),
+		HeartbeatLastTimestamp: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "briihass_last_heartbeat_timestamp_seconds",
+			Help: "Unix time of the most recent /heartbeat POST.",
 		}),
 
 		MQTTMarshalFailed: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -161,6 +185,11 @@ func New() *Registry {
 		RawPostInsertErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "briihass_raw_post_insert_errors_total",
 			Help: "Failures to persist a captured /ingest or /heartbeat envelope while capture_full_posts is on.",
+		}),
+
+		ObservedAPsRollupFailed: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "briihass_observed_aps_rollup_failed_total",
+			Help: "Times the observed_aps rollup upsert inside InsertObservations failed and was swallowed. The observation rows still persisted (CopyFrom committed); only the /admin/zones AP-label rollup is stale until the next successful batch. Sustained non-zero means the zones page stops surfacing newly-seen APs.",
 		}),
 
 		ObservationsRowsDropped: prometheus.NewCounter(prometheus.CounterOpts{
@@ -209,8 +238,9 @@ func New() *Registry {
 		r.UnknownBeacons, r.UnknownAP, r.AuthFailures, r.HeartbeatGateways,
 		r.BeaconZone, r.BeaconInSticky, r.PerAPEffectiveRSSI,
 		r.ArrivalLatencySeconds, r.MQTTPublishOK, r.MQTTPublishErrors,
-		r.MQTTQueueDepth, r.MQTTDropped, r.MQTTConnected, r.MQTTMarshalFailed,
-		r.EngineEventsDropped, r.RawPostInsertErrors,
+		r.MQTTQueueDepth, r.MQTTDropped, r.MQTTSkipped, r.MQTTConnected, r.MQTTMarshalFailed,
+		r.IngestOK, r.IngestLastTimestamp, r.HeartbeatLastTimestamp,
+		r.EngineEventsDropped, r.RawPostInsertErrors, r.ObservedAPsRollupFailed,
 		r.ObservationsRowsDropped, r.ObservationsSubmitDropped,
 		r.RetentionSkipped, r.RetentionPruneFailed,
 		r.MQTTInitialConnectFailed, r.MQTTPublisherDropLogs,

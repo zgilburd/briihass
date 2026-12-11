@@ -48,10 +48,27 @@ type Observation struct {
 	Tracked      bool
 }
 
-// InsertObservations writes a batch via pgx.CopyFrom — one network
-// round trip per batch regardless of len(obs). Empty slices are no-ops.
-// Returns an error if any row has an empty uuid or ap_mac; validation
-// runs up front so a single bad row can't partially commit.
+// observedAP is the reduced rollup row for one AP within a batch.
+// Invariant (latest-wins with name preservation): lastSeen is the MAX
+// ObservedAt across the batch for this ap_mac; apName is the name from
+// the most-recent observation that carried a NON-EMPTY name (so a later
+// blank-named advert never clobbers a previously-good name). Both fields
+// feed observed_aps (an empty apName persists as NULL and, via COALESCE on
+// conflict, never overwrites a stored name); the timestamp used to order names within
+// the batch is reduce-local scratch (see latestObservedAPs), not state on
+// this type — so there is no apName/nameAt coupling to violate.
+type observedAP struct {
+	apName   string
+	lastSeen time.Time
+}
+
+// InsertObservations writes a batch in two round trips: a pgx.CopyFrom
+// for the observation rows (one round trip regardless of len(obs)) plus a
+// pipelined SendBatch upsert into the observed_aps rollup (see
+// upsertObservedAPs). Empty slices are no-ops. Returns an error if any row
+// has an empty kind, key, or ap_mac; validation runs up front so a single
+// bad row can't partially commit. The rollup upsert is best-effort — its
+// failure is swallowed, see below.
 func (s *Postgres) InsertObservations(ctx context.Context, obs []Observation) error {
 	if len(obs) == 0 {
 		return nil
@@ -112,6 +129,86 @@ func (s *Postgres) InsertObservations(ctx context.Context, obs []Observation) er
 	}
 	if int(n) != len(rows) {
 		return fmt.Errorf("copy observations: wrote %d of %d rows", n, len(rows))
+	}
+	if err := s.upsertObservedAPs(ctx, obs); err != nil {
+		// Swallow: InsertObservations is NOT idempotent. The CopyFrom
+		// above has already committed the observation rows, and
+		// `observations` has no unique constraint, so returning here
+		// would make writer.go insertWithRetry re-run the full CopyFrom
+		// and DUPLICATE every row. Keep the hot path successful and let
+		// the next batch refresh the rollup. Surfaced via the
+		// onRollupFailed hook (Prometheus counter) and a Warn that
+		// escalates to Error after rollupFailEscalateAt consecutive failures.
+		s.onRollupFailedHook(len(obs), err)
+	} else {
+		s.rollupSucceeded()
+	}
+	return nil
+}
+
+func latestObservedAPs(obs []Observation) map[string]observedAP {
+	latest := make(map[string]observedAP, len(obs))
+	// nameAt[mac] is the ObservedAt of the name currently stored in
+	// latest[mac].apName. Reduce-local only — it orders names within the
+	// batch so an out-of-order older non-empty name can't override a newer
+	// one, but it is never persisted, so it isn't a field on observedAP.
+	nameAt := make(map[string]time.Time, len(obs))
+	for _, o := range obs {
+		cur := latest[o.APMac] // zero value when first seen
+		// Track the max timestamp independently of the name.
+		if o.ObservedAt.After(cur.lastSeen) {
+			cur.lastSeen = o.ObservedAt
+		}
+		// Prefer the most-recent NON-EMPTY name. !Before (>=) lets an
+		// equal-timestamp non-empty name later in the slice win the tie
+		// (latest-wins intent); an empty name never overwrites a stored one.
+		if o.APName != "" && (cur.apName == "" || !o.ObservedAt.Before(nameAt[o.APMac])) {
+			cur.apName = o.APName
+			nameAt[o.APMac] = o.ObservedAt
+		}
+		latest[o.APMac] = cur
+	}
+	return latest
+}
+
+func (s *Postgres) upsertObservedAPs(ctx context.Context, obs []Observation) error {
+	latest := latestObservedAPs(obs)
+	if len(latest) == 0 {
+		return nil
+	}
+	batch := &pgx.Batch{}
+	for mac, ap := range latest {
+		var apName any
+		if ap.apName != "" {
+			apName = ap.apName
+		}
+		batch.Queue(`
+			INSERT INTO observed_aps (ap_mac, ap_name, last_seen)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (ap_mac) DO UPDATE SET
+				ap_name = COALESCE(EXCLUDED.ap_name, observed_aps.ap_name),
+				last_seen = EXCLUDED.last_seen
+			WHERE observed_aps.last_seen <= EXCLUDED.last_seen
+		`, mac, apName, ap.lastSeen)
+	}
+
+	br := s.pool.SendBatch(ctx, batch)
+	// Drain every queued result before Close (an undrained result leaks
+	// the connection). Keep only firstErr: a pgx batch runs in one implicit
+	// transaction, so the first failing Exec aborts it and every later Exec
+	// returns "current transaction is aborted" noise — firstErr is the root
+	// cause, the rest are not worth joining.
+	var firstErr error
+	for range latest {
+		if _, err := br.Exec(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if err := br.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if firstErr != nil {
+		return fmt.Errorf("upsert observed_aps: %w", firstErr)
 	}
 	return nil
 }
@@ -224,10 +321,10 @@ func (s *Postgres) ListObservationsForDevice(ctx context.Context, kind, key stri
 // label" without operator typing.
 func (s *Postgres) ListAPsSince(ctx context.Context, since time.Time) (map[string]string, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT ON (ap_mac) ap_mac, COALESCE(ap_name, '')
-		  FROM observations
-		 WHERE observed_at >= $1
-		 ORDER BY ap_mac, observed_at DESC
+		SELECT ap_mac, COALESCE(ap_name, '')
+		  FROM observed_aps
+		 WHERE last_seen >= $1
+		 ORDER BY ap_mac
 	`, since)
 	if err != nil {
 		return nil, fmt.Errorf("query aps: %w", err)
@@ -244,16 +341,38 @@ func (s *Postgres) ListAPsSince(ctx context.Context, since time.Time) (map[strin
 	return out, rows.Err()
 }
 
-// PruneOlderThan deletes observations + raw_posts older than `before`.
+// PruneOlderThan deletes rows older than `before` from observations,
+// observed_aps, and raw_posts in a single transaction, so a partial
+// failure rolls back and counts are returned only on full success.
 // Run by the retention worker.
 func (s *Postgres) PruneOlderThan(ctx context.Context, before time.Time) (observations, rawPosts int64, err error) {
-	tag1, err := s.pool.Exec(ctx, `DELETE FROM observations WHERE observed_at < $1`, before)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("prune begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	tagObs, err := tx.Exec(ctx, `DELETE FROM observations WHERE observed_at < $1`, before)
 	if err != nil {
 		return 0, 0, fmt.Errorf("prune observations: %w", err)
 	}
-	tag2, err := s.pool.Exec(ctx, `DELETE FROM raw_posts WHERE received_at < $1`, before)
+	tagAP, err := tx.Exec(ctx, `DELETE FROM observed_aps WHERE last_seen < $1`, before)
 	if err != nil {
-		return tag1.RowsAffected(), 0, fmt.Errorf("prune raw_posts: %w", err)
+		return 0, 0, fmt.Errorf("prune observed_aps: %w", err)
 	}
-	return tag1.RowsAffected(), tag2.RowsAffected(), nil
+	tagRaw, err := tx.Exec(ctx, `DELETE FROM raw_posts WHERE received_at < $1`, before)
+	if err != nil {
+		return 0, 0, fmt.Errorf("prune raw_posts: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, 0, fmt.Errorf("prune commit: %w", err)
+	}
+	// observed_aps prune count is not part of the return signature (the
+	// retention worker only reports observations + raw_posts); surface it
+	// at Info — the production logger runs at LevelInfo, so a Debug line
+	// would be invisible, making a misbehaving rollup prune (table growing
+	// unbounded, or over-deleting and emptying /admin/zones) undetectable.
+	// One line per prune cycle, off the hot path.
+	s.log.Info("pruned observed_aps rollup", "rows", tagAP.RowsAffected())
+	return tagObs.RowsAffected(), tagRaw.RowsAffected(), nil
 }
