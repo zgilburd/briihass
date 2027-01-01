@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/eclipse/paho.mqtt.golang v1.5.2
-	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jackc/pgx/v5 v5.14.1
 	github.com/mochi-mqtt/server/v2 v2.7.9
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
